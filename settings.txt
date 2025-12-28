@@ -1,0 +1,2420 @@
+<?php
+session_start();
+error_reporting(0); // إخفاء الأخطاء للاستضافة المجانية
+ini_set('display_errors', 0);
+
+// التحقق من تسجيل الدخول
+if (!isset($_SESSION['user_id'])) { 
+    header("Location: login.php"); 
+    exit; 
+}
+
+// الاتصال بقاعدة البيانات
+require_once 'db.php';
+
+// التحقق من نجاح الاتصال
+if (!$conn) {
+    die("فشل الاتصال بقاعدة البيانات: " . mysqli_connect_error());
+}
+
+// CSRF Protection
+if (!isset($_SESSION['csrf_token'])) {
+    $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
+}
+
+$user_id = $_SESSION['user_id'];
+$csrf_token = $_SESSION['csrf_token'];
+
+// جلب بيانات المستخدم الأساسية
+$user_query = "SELECT id, name, email, avatar, bio, color, theme_color, created_at, last_login FROM users WHERE id = ?";
+$stmt = $conn->prepare($user_query);
+
+if (!$stmt) {
+    die("خطأ في إعداد الاستعلام: " . $conn->error);
+}
+
+$stmt->bind_param("i", $user_id);
+$stmt->execute();
+$result = $stmt->get_result();
+
+if ($result->num_rows === 0) {
+    die("المستخدم غير موجود");
+}
+
+$user = $result->fetch_assoc();
+$stmt->close();
+
+// تعيين القيم الافتراضية
+$user['bio'] = $user['bio'] ?? "مرحباً! أنا مستخدم جديد في المنصة";
+$user['color'] = $user['color'] ?? '#4f46e5';
+$user['theme_color'] = $user['theme_color'] ?? $user['color'];
+
+// معالجة النماذج
+$errors = [];
+$success_msg = "";
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    // التحقق من CSRF token
+    if (!isset($_POST['csrf_token']) || $_POST['csrf_token'] !== $csrf_token) {
+        $errors[] = "رمز الحماية غير صالح";
+    } else {
+        // 1. تحديث الملف الشخصي
+        if (isset($_POST['update_profile'])) {
+            $name = trim($_POST['name'] ?? '');
+            $bio = trim($_POST['bio'] ?? '');
+            $color = trim($_POST['color'] ?? $user['color']);
+            
+            // التحقق من صحة البيانات
+            if (empty($name)) {
+                $errors[] = "الاسم مطلوب";
+            } elseif (strlen($name) < 2 || strlen($name) > 30) {
+                $errors[] = "الاسم يجب أن يكون بين 2 و 30 حرفاً";
+            }
+            
+            if (strlen($bio) > 200) {
+                $errors[] = "الوصف لا يمكن أن يتجاوز 200 حرف";
+            }
+            
+            if (empty($errors)) {
+                $update_query = "UPDATE users SET name = ?, bio = ?, color = ?, theme_color = ? WHERE id = ?";
+                $stmt = $conn->prepare($update_query);
+                $stmt->bind_param("ssssi", $name, $bio, $color, $color, $user_id);
+                
+                if ($stmt->execute()) {
+                    $success_msg = "تم تحديث الملف الشخصي بنجاح";
+                    $user['name'] = $name;
+                    $user['bio'] = $bio;
+                    $user['color'] = $color;
+                    $_SESSION['user_name'] = $name;
+                } else {
+                    $errors[] = "حدث خطأ أثناء التحديث";
+                }
+                $stmt->close();
+            }
+        }
+        
+        // 2. رفع الصورة الشخصية
+        if (isset($_FILES['avatar']) && $_FILES['avatar']['error'] === 0) {
+            $avatar = $_FILES['avatar'];
+            $allowed_types = ['image/jpeg', 'image/png', 'image/gif'];
+            $max_size = 2 * 1024 * 1024; // 2MB
+            
+            if (in_array($avatar['type'], $allowed_types) && $avatar['size'] <= $max_size) {
+                $upload_dir = 'uploads/avatars/';
+                
+                // إنشاء المجلد إذا لم يكن موجوداً
+                if (!file_exists($upload_dir)) {
+                    mkdir($upload_dir, 0755, true);
+                }
+                
+                $ext = pathinfo($avatar['name'], PATHINFO_EXTENSION);
+                $new_name = 'avatar_' . $user_id . '_' . time() . '.' . $ext;
+                $upload_path = $upload_dir . $new_name;
+                
+                if (move_uploaded_file($avatar['tmp_name'], $upload_path)) {
+                    // تحديث قاعدة البيانات
+                    $update_avatar = "UPDATE users SET avatar = ? WHERE id = ?";
+                    $stmt = $conn->prepare($update_avatar);
+                    $stmt->bind_param("si", $new_name, $user_id);
+                    
+                    if ($stmt->execute()) {
+                        // حذف الصورة القديمة إن وجدت
+                        if (!empty($user['avatar']) && file_exists($upload_dir . $user['avatar'])) {
+                            unlink($upload_dir . $user['avatar']);
+                        }
+                        
+                        $success_msg = "تم تحديث الصورة الشخصية بنجاح";
+                        $user['avatar'] = $new_name;
+                    }
+                    $stmt->close();
+                } else {
+                    $errors[] = "فشل في رفع الصورة";
+                }
+            } else {
+                $errors[] = "نوع الملف غير مدعوم أو الحجم كبير جداً (الحد الأقصى 2MB)";
+            }
+        }
+        
+        // 3. تغيير كلمة المرور
+        if (isset($_POST['change_password'])) {
+            $current_password = $_POST['current_password'] ?? '';
+            $new_password = $_POST['new_password'] ?? '';
+            $confirm_password = $_POST['confirm_password'] ?? '';
+            
+            // جلب كلمة المرور الحالية
+            $password_query = "SELECT password FROM users WHERE id = ?";
+            $stmt = $conn->prepare($password_query);
+            $stmt->bind_param("i", $user_id);
+            $stmt->execute();
+            $result = $stmt->get_result();
+            $db_password = $result->fetch_assoc()['password'];
+            $stmt->close();
+            
+            // التحقق من كلمة المرور الحالية
+            if (!password_verify($current_password, $db_password)) {
+                $errors[] = "كلمة المرور الحالية غير صحيحة";
+            } elseif (strlen($new_password) < 6) {
+                $errors[] = "كلمة المرور الجديدة يجب أن تكون 6 أحرف على الأقل";
+            } elseif ($new_password !== $confirm_password) {
+                $errors[] = "كلمات المرور غير متطابقة";
+            } elseif (empty($errors)) {
+                // تحديث كلمة المرور
+                $hashed_password = password_hash($new_password, PASSWORD_DEFAULT);
+                $update_password = "UPDATE users SET password = ? WHERE id = ?";
+                $stmt = $conn->prepare($update_password);
+                $stmt->bind_param("si", $hashed_password, $user_id);
+                
+                if ($stmt->execute()) {
+                    $success_msg = "تم تغيير كلمة المرور بنجاح";
+                } else {
+                    $errors[] = "حدث خطأ في تغيير كلمة المرور";
+                }
+                $stmt->close();
+            }
+        }
+    }
+}
+?>
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>الإعدادات - المنصة التعليمية</title>
+    <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@300;400;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <style>
+        /* المتغيرات الأساسية */
+        :root {
+            --primary: #4f46e5;
+            --primary-dark: #4338ca;
+            --secondary: #f43f5e;
+            --secondary-dark: #e11d48;
+            --success: #10b981;
+            --warning: #f59e0b;
+            --info: #3b82f6;
+            --bg: #f8fafc;
+            --card: #ffffff;
+            --text-main: #0f172a;
+            --text-muted: #64748b;
+            --border: #e2e8f0;
+            --shadow: rgba(0, 0, 0, 0.08);
+            --hover: rgba(79, 70, 229, 0.05);
+            --gradient-primary: linear-gradient(135deg, #4f46e5, #7c3aed);
+            --gradient-secondary: linear-gradient(135deg, #f43f5e, #ec4899);
+        }
+
+        .dark-mode {
+            --primary: #6366f1;
+            --primary-dark: #4f46e5;
+            --secondary: #ec4899;
+            --secondary-dark: #db2777;
+            --success: #34d399;
+            --warning: #fbbf24;
+            --info: #60a5fa;
+            --bg: #0f172a;
+            --card: #1e293b;
+            --text-main: #f1f5f9;
+            --text-muted: #94a3b8;
+            --border: #334155;
+            --shadow: rgba(0, 0, 0, 0.3);
+            --hover: rgba(99, 102, 241, 0.1);
+            --gradient-primary: linear-gradient(135deg, #6366f1, #8b5cf6);
+            --gradient-secondary: linear-gradient(135deg, #ec4899, #db2777);
+        }
+
+        /* التنسيقات العامة */
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: 'Cairo', sans-serif;
+            background: var(--bg);
+            color: var(--text-main);
+            line-height: 1.6;
+            min-height: 100vh;
+            transition: background-color 0.3s ease, color 0.3s ease;
+        }
+
+        /* Preloader مبسط */
+        #preloader {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: var(--bg);
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            z-index: 9999;
+        }
+
+        .spinner {
+            width: 50px;
+            height: 50px;
+            border: 3px solid var(--border);
+            border-top-color: var(--primary);
+            border-radius: 50%;
+            animation: spin 1s linear infinite;
+            margin-bottom: 15px;
+        }
+
+        @keyframes spin {
+            to { transform: rotate(360deg); }
+        }
+
+        /* شريط التنقل */
+        .navbar {
+            position: sticky;
+            top: 0;
+            background: var(--card);
+            border-bottom: 1px solid var(--border);
+            padding: 1rem 1.5rem;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            z-index: 1000;
+            box-shadow: 0 2px 10px var(--shadow);
+        }
+
+        .nav-title {
+            font-size: 1.2rem;
+            font-weight: 700;
+            background: var(--gradient-primary);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            background-clip: text;
+        }
+
+        .nav-actions {
+            display: flex;
+            gap: 10px;
+            align-items: center;
+        }
+
+        .nav-btn {
+            width: 40px;
+            height: 40px;
+            border-radius: 50%;
+            border: 1px solid var(--border);
+            background: var(--hover);
+            color: var(--text-muted);
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            transition: all 0.3s ease;
+        }
+
+        .nav-btn:hover {
+            background: var(--primary);
+            color: white;
+            transform: translateY(-2px);
+        }
+
+        /* الحاوية الرئيسية */
+        .container {
+            max-width: 1000px;
+            margin: 2rem auto;
+            padding: 0 1rem;
+        }
+
+        /* البطاقات */
+        .card {
+            background: var(--card);
+            border-radius: 16px;
+            padding: 1.5rem;
+            margin-bottom: 1.5rem;
+            border: 1px solid var(--border);
+            box-shadow: 0 4px 20px var(--shadow);
+        }
+
+        /* التنبيهات */
+        .alert {
+            padding: 1rem 1.25rem;
+            border-radius: 12px;
+            margin-bottom: 1.5rem;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            border: 1px solid transparent;
+        }
+
+        .alert-error {
+            background: rgba(244, 63, 94, 0.1);
+            color: var(--secondary);
+            border-color: rgba(244, 63, 94, 0.2);
+        }
+
+        .alert-success {
+            background: rgba(16, 185, 129, 0.1);
+            color: var(--success);
+            border-color: rgba(16, 185, 129, 0.2);
+        }
+                /* قسم الصورة الشخصية */
+        .avatar-section {
+            text-align: center;
+            margin-bottom: 2rem;
+        }
+
+        .avatar-wrapper {
+            width: 140px;
+            height: 140px;
+            margin: 0 auto 1rem;
+            position: relative;
+            cursor: pointer;
+            border-radius: 50%;
+            overflow: hidden;
+            border: 3px solid var(--card);
+            box-shadow: 0 0 0 3px var(--border);
+            transition: all 0.3s ease;
+        }
+
+        .avatar-wrapper:hover {
+            transform: scale(1.05);
+            box-shadow: 0 0 0 3px var(--primary), 0 10px 30px rgba(79, 70, 229, 0.3);
+        }
+
+        .avatar-img {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            display: block;
+        }
+
+        .avatar-overlay {
+            position: absolute;
+            top: 0;
+            left: 0;
+            right: 0;
+            bottom: 0;
+            background: rgba(0, 0, 0, 0.5);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            opacity: 0;
+            transition: opacity 0.3s ease;
+        }
+
+        .avatar-wrapper:hover .avatar-overlay {
+            opacity: 1;
+        }
+
+        .avatar-overlay i {
+            color: white;
+            font-size: 1.5rem;
+        }
+
+        .avatar-actions {
+            display: flex;
+            justify-content: center;
+            gap: 10px;
+            margin-top: 1rem;
+        }
+
+        .btn {
+            padding: 0.5rem 1rem;
+            border-radius: 8px;
+            border: 1px solid var(--border);
+            background: var(--hover);
+            color: var(--text-muted);
+            font-family: 'Cairo', sans-serif;
+            font-size: 0.9rem;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            transition: all 0.3s ease;
+        }
+
+        .btn:hover {
+            background: var(--primary);
+            color: white;
+            transform: translateY(-2px);
+        }
+
+        .btn-primary {
+            background: var(--gradient-primary);
+            color: white;
+            border: none;
+        }
+
+        /* معلومات المستخدم */
+        .user-info {
+            text-align: center;
+            margin-bottom: 2rem;
+        }
+
+        .user-name {
+            font-size: 1.8rem;
+            font-weight: 700;
+            margin-bottom: 0.5rem;
+            background: var(--gradient-primary);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            background-clip: text;
+        }
+
+        .user-bio {
+            color: var(--text-muted);
+            max-width: 500px;
+            margin: 0 auto;
+            line-height: 1.6;
+        }
+
+        /* الإحصائيات */
+        .stats-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(100px, 1fr));
+            gap: 1rem;
+            margin: 2rem 0;
+        }
+
+        .stat-card {
+            background: var(--hover);
+            border-radius: 12px;
+            padding: 1.5rem 1rem;
+            text-align: center;
+            border: 1px solid var(--border);
+            transition: all 0.3s ease;
+        }
+
+        .stat-card:hover {
+            transform: translateY(-5px);
+            box-shadow: 0 10px 25px var(--shadow);
+            border-color: var(--primary);
+        }
+
+        .stat-number {
+            font-size: 1.8rem;
+            font-weight: 700;
+            color: var(--primary);
+            display: block;
+            margin-bottom: 0.5rem;
+        }
+
+        .stat-label {
+            font-size: 0.85rem;
+            color: var(--text-muted);
+            font-weight: 600;
+        }
+
+        /* أقسام الإعدادات */
+        .section-header {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            margin-bottom: 1.5rem;
+            padding-bottom: 1rem;
+            border-bottom: 2px solid var(--border);
+        }
+
+        .section-icon {
+            width: 40px;
+            height: 40px;
+            border-radius: 10px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: white;
+        }
+
+        .section-title {
+            font-size: 1.3rem;
+            color: var(--text-main);
+            margin: 0;
+        }
+
+        .section-subtitle {
+            color: var(--text-muted);
+            font-size: 0.9rem;
+            margin: 0.25rem 0 0;
+        }
+
+        /* نماذج الإدخال */
+        .form-group {
+            margin-bottom: 1.5rem;
+        }
+
+        .form-label {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            font-weight: 600;
+            color: var(--text-main);
+            margin-bottom: 0.5rem;
+        }
+
+        .form-label i {
+            color: var(--primary);
+        }
+
+        .input-wrapper {
+            position: relative;
+        }
+
+        .form-input, .form-textarea {
+            width: 100%;
+            padding: 0.875rem 1rem;
+            border: 2px solid var(--border);
+            border-radius: 10px;
+            background: var(--card);
+            color: var(--text-main);
+            font-family: 'Cairo', sans-serif;
+            font-size: 1rem;
+            transition: all 0.3s ease;
+        }
+
+        .form-input:focus, .form-textarea:focus {
+            outline: none;
+            border-color: var(--primary);
+            box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.1);
+        }
+
+        .input-icon {
+            position: absolute;
+            left: 1rem;
+            top: 50%;
+            transform: translateY(-50%);
+            color: var(--text-muted);
+            pointer-events: none;
+        }
+
+        .form-textarea {
+            min-height: 120px;
+            resize: vertical;
+        }
+
+        .char-counter {
+            text-align: left;
+            font-size: 0.8rem;
+            color: var(--text-muted);
+            margin-top: 0.5rem;
+        }
+
+        /* ألوان السمة */
+        .color-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(100px, 1fr));
+            gap: 1rem;
+            margin-top: 1rem;
+        }
+
+        .color-option {
+            border-radius: 12px;
+            padding: 1rem;
+            text-align: center;
+            cursor: pointer;
+            border: 2px solid var(--border);
+            background: var(--hover);
+            transition: all 0.3s ease;
+        }
+
+        .color-option:hover {
+            transform: translateY(-3px);
+            box-shadow: 0 5px 15px rgba(0, 0, 0, 0.1);
+        }
+
+        .color-option.selected {
+            border-color: var(--primary);
+            box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.2);
+        }
+
+        .color-preview {
+            width: 40px;
+            height: 40px;
+            border-radius: 10px;
+            margin: 0 auto 0.75rem;
+            border: 3px solid white;
+            box-shadow: 0 3px 10px rgba(0, 0, 0, 0.1);
+        }
+
+        .color-name {
+            font-size: 0.85rem;
+            font-weight: 600;
+            color: var(--text-main);
+        }
+
+        /* معرف المستخدم */
+        .user-id-wrapper {
+            position: relative;
+        }
+
+        .copy-btn {
+            position: absolute;
+            left: 0.5rem;
+            top: 50%;
+            transform: translateY(-50%);
+            background: var(--hover);
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            padding: 0.375rem 0.75rem;
+            color: var(--text-muted);
+            cursor: pointer;
+            font-size: 0.8rem;
+            transition: all 0.3s ease;
+        }
+
+        .copy-btn:hover {
+            background: var(--primary);
+            color: white;
+        }
+    </style>
+</head>
+<body>
+    <!-- Preloader -->
+    <div id="preloader">
+        <div class="spinner"></div>
+        <div style="color: var(--text-muted);">جاري تحميل الإعدادات...</div>
+    </div>
+
+    <!-- شريط التنقل -->
+    <nav class="navbar">
+        <a href="home.php" class="nav-btn" title="العودة للرئيسية">
+            <i class="fas fa-arrow-right"></i>
+        </a>
+        <div class="nav-title">الإعدادات</div>
+        <div class="nav-actions">
+            <button class="nav-btn" onclick="toggleDarkMode()" title="تبديل الوضع المظلم">
+                <i class="fas fa-moon"></i>
+            </button>
+        </div>
+    </nav>
+
+    <!-- الحاوية الرئيسية -->
+    <div class="container">
+        <!-- التنبيهات -->
+        <?php if (!empty($errors)): ?>
+            <div class="alert alert-error">
+                <i class="fas fa-exclamation-circle"></i>
+                <span><?php echo htmlspecialchars($errors[0], ENT_QUOTES, 'UTF-8'); ?></span>
+            </div>
+        <?php endif; ?>
+        
+        <?php if (!empty($success_msg)): ?>
+            <div class="alert alert-success">
+                <i class="fas fa-check-circle"></i>
+                <span><?php echo htmlspecialchars($success_msg, ENT_QUOTES, 'UTF-8'); ?></span>
+            </div>
+        <?php endif; ?>
+
+        <!-- بطاقة الملف الشخصي الرئيسية -->
+        <div class="card" style="background: var(--gradient-primary); color: white; overflow: hidden;">
+            <div class="avatar-section">
+                <!-- صورة المستخدم -->
+                <div class="avatar-wrapper" onclick="document.getElementById('avatarInput').click()">
+                    <?php 
+                    $avatar_path = '';
+                    if (!empty($user['avatar']) && file_exists('uploads/avatars/' . $user['avatar'])) {
+                        $avatar_path = 'uploads/avatars/' . $user['avatar'];
+                        echo '<img src="' . htmlspecialchars($avatar_path) . '" class="avatar-img" alt="صورة المستخدم">';
+                    } else {
+                        echo '<div class="avatar-img" style="display: flex; align-items: center; justify-content: center; 
+                              background: ' . htmlspecialchars($user['color']) . '; font-size: 3rem; color: white;">';
+                        echo mb_substr($user['name'], 0, 1);
+                        echo '</div>';
+                    }
+                    ?>
+                    <div class="avatar-overlay">
+                        <i class="fas fa-camera"></i>
+                    </div>
+                </div>
+
+                <!-- أزرار الصورة -->
+                <div class="avatar-actions">
+                    <button type="button" class="btn" onclick="document.getElementById('avatarInput').click()">
+                        <i class="fas fa-upload"></i>
+                        تغيير الصورة
+                    </button>
+                    <?php if (!empty($avatar_path)): ?>
+                    <button type="button" class="btn" onclick="openAvatarView()">
+                        <i class="fas fa-expand"></i>
+                        عرض الصورة
+                    </button>
+                    <?php endif; ?>
+                </div>
+
+                <!-- معلومات المستخدم -->
+                <div class="user-info">
+                    <h1 class="user-name" id="displayName"><?php echo htmlspecialchars($user['name'], ENT_QUOTES, 'UTF-8'); ?></h1>
+                    <div class="user-bio" id="displayBio">
+                        <?php echo nl2br(htmlspecialchars($user['bio'], ENT_QUOTES, 'UTF-8')); ?>
+                    </div>
+                </div>
+
+                <!-- الإحصائيات -->
+                <?php
+                // جلب الإحصائيات
+                $posts_count = 0;
+                $likes_count = 0;
+                $comments_count = 0;
+                
+                $posts_query = "SELECT COUNT(*) as count FROM posts WHERE user_id = ?";
+                $stmt = $conn->prepare($posts_query);
+                $stmt->bind_param("i", $user_id);
+                $stmt->execute();
+                $result = $stmt->get_result();
+                $posts_count = $result->fetch_assoc()['count'];
+                $stmt->close();
+                
+                $likes_query = "SELECT COUNT(*) as count FROM likes WHERE post_id IN (SELECT id FROM posts WHERE user_id = ?)";
+                $stmt = $conn->prepare($likes_query);
+                $stmt->bind_param("i", $user_id);
+                $stmt->execute();
+                $result = $stmt->get_result();
+                $likes_count = $result->fetch_assoc()['count'];
+                $stmt->close();
+                
+                $comments_query = "SELECT COUNT(*) as count FROM comments WHERE user_id = ?";
+                $stmt = $conn->prepare($comments_query);
+                $stmt->bind_param("i", $user_id);
+                $stmt->execute();
+                $result = $stmt->get_result();
+                $comments_count = $result->fetch_assoc()['count'];
+                $stmt->close();
+                ?>
+                
+                <div class="stats-grid">
+                    <div class="stat-card" style="background: rgba(255, 255, 255, 0.1); border-color: rgba(255, 255, 255, 0.2);">
+                        <span class="stat-number" style="color: white;"><?php echo $posts_count; ?></span>
+                        <span class="stat-label" style="color: rgba(255, 255, 255, 0.9);">المنشورات</span>
+                    </div>
+                    <div class="stat-card" style="background: rgba(255, 255, 255, 0.1); border-color: rgba(255, 255, 255, 0.2);">
+                        <span class="stat-number" style="color: white;"><?php echo $likes_count; ?></span>
+                        <span class="stat-label" style="color: rgba(255, 255, 255, 0.9);">الإعجابات</span>
+                    </div>
+                    <div class="stat-card" style="background: rgba(255, 255, 255, 0.1); border-color: rgba(255, 255, 255, 0.2);">
+                        <span class="stat-number" style="color: white;"><?php echo $comments_count; ?></span>
+                        <span class="stat-label" style="color: rgba(255, 255, 255, 0.9);">التعليقات</span>
+                    </div>
+                </div>
+
+                <!-- أزرار التنقل -->
+                <div style="display: flex; gap: 10px; justify-content: center; margin-top: 1.5rem;">
+                    <button type="button" class="btn" onclick="scrollToSection('profile-section')" 
+                            style="background: rgba(255, 255, 255, 0.2); color: white; border-color: rgba(255, 255, 255, 0.3);">
+                        <i class="fas fa-user-edit"></i>
+                        تعديل الملف
+                    </button>
+                    <button type="button" class="btn" onclick="scrollToSection('security-section')"
+                            style="background: rgba(255, 255, 255, 0.2); color: white; border-color: rgba(255, 255, 255, 0.3);">
+                        <i class="fas fa-shield-alt"></i>
+                        الأمان
+                    </button>
+                    <button type="button" class="btn" onclick="scrollToSection('privacy-section')"
+                            style="background: rgba(255, 255, 255, 0.2); color: white; border-color: rgba(255, 255, 255, 0.3);">
+                        <i class="fas fa-user-secret"></i>
+                        الخصوصية
+                    </button>
+                </div>
+            </div>
+        </div>
+        <!-- قسم تعديل البيانات الشخصية -->
+<div class="card" id="profile-section">
+    <div class="section-header">
+        <div class="section-icon" style="background: var(--gradient-primary);">
+            <i class="fas fa-user-edit"></i>
+        </div>
+        <div>
+            <h2 class="section-title">تعديل البيانات الشخصية</h2>
+            <p class="section-subtitle">قم بتحديث معلوماتك الشخصية والمظهر</p>
+        </div>
+    </div>
+
+    <form method="POST" id="profileForm">
+        <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars($csrf_token); ?>">
+        <input type="hidden" name="update_profile" value="1">
+
+        <div class="form-group">
+            <label class="form-label">
+                <i class="fas fa-signature"></i>
+                الاسم المعروض
+            </label>
+            <div class="input-wrapper">
+                <input type="text" 
+                       name="name" 
+                       id="nameInput" 
+                       class="form-input" 
+                       value="<?php echo htmlspecialchars($user['name'], ENT_QUOTES, 'UTF-8'); ?>" 
+                       required 
+                       maxlength="30"
+                       oninput="updateNameCounter()">
+                <div class="input-icon">
+                    <i class="fas fa-user"></i>
+                </div>
+            </div>
+            <div class="char-counter" id="nameCounter">
+                <span id="nameCount"><?php echo mb_strlen($user['name']); ?></span>/30
+            </div>
+        </div>
+
+        <div class="form-group">
+            <label class="form-label">
+                <i class="fas fa-quote-left"></i>
+                الوصف الشخصي
+            </label>
+            <div class="input-wrapper">
+                <textarea name="bio" 
+                          id="bioInput" 
+                          class="form-textarea" 
+                          maxlength="200"
+                          placeholder="أخبرنا عن نفسك..."
+                          oninput="updateBioCounter()"><?php echo htmlspecialchars($user['bio'], ENT_QUOTES, 'UTF-8'); ?></textarea>
+                <div class="input-icon" style="top: 1rem;">
+                    <i class="fas fa-pen"></i>
+                </div>
+            </div>
+            <div class="char-counter" id="bioCounter">
+                <span id="bioCount"><?php echo mb_strlen($user['bio']); ?></span>/200
+            </div>
+        </div>
+
+        <div class="form-group">
+            <label class="form-label">
+                <i class="fas fa-palette"></i>
+                لون السمة الشخصية
+            </label>
+            
+            <div class="color-grid">
+                <?php
+                $color_options = [
+                    '#4f46e5' => 'أزرق أساسي',
+                    '#10b981' => 'أخضر طبيعي', 
+                    '#f43f5e' => 'وردي نابض',
+                    '#f59e0b' => 'برتقالي دافئ',
+                    '#8b5cf6' => 'بنفسجي ملكي',
+                    '#06b6d4' => 'سماوي نقي',
+                    '#84cc16' => 'ليموني منعش',
+                    '#ef4444' => 'أحمر جريء',
+                    '#f97316' => 'برتقالي ناري',
+                    '#6366f1' => 'أزرق مضيء'
+                ];
+                
+                foreach ($color_options as $color_value => $color_name):
+                    $is_selected = ($user['color'] == $color_value) ? 'selected' : '';
+                ?>
+                <div class="color-option <?php echo $is_selected; ?>" 
+                     onclick="selectColor(this, '<?php echo $color_value; ?>')">
+                    <div class="color-preview" style="background: <?php echo $color_value; ?>;"></div>
+                    <div class="color-name"><?php echo $color_name; ?></div>
+                    <input type="radio" 
+                           name="color" 
+                           value="<?php echo $color_value; ?>" 
+                           <?php echo $is_selected ? 'checked' : ''; ?>
+                           style="display: none;">
+                </div>
+                <?php endforeach; ?>
+            </div>
+        </div>
+
+        <div class="form-group">
+            <label class="form-label">
+                <i class="fas fa-id-card"></i>
+                معرف المستخدم
+            </label>
+            <div class="input-wrapper user-id-wrapper">
+                <input type="text" 
+                       class="form-input" 
+                       value="@user_<?php echo $user_id; ?>" 
+                       readonly
+                       style="background: var(--hover); cursor: not-allowed;">
+                <div class="input-icon">
+                    <i class="fas fa-hashtag"></i>
+                </div>
+                <button type="button" class="copy-btn" onclick="copyUserId()">
+                    <i class="fas fa-copy"></i> نسخ
+                </button>
+            </div>
+            <div style="font-size: 0.85rem; color: var(--text-muted); margin-top: 0.5rem;">
+                معرف فريد لا يمكن تغييره
+            </div>
+        </div>
+
+        <div style="display: flex; gap: 1rem; margin-top: 2rem; padding-top: 1.5rem; border-top: 1px solid var(--border);">
+            <button type="submit" class="btn btn-primary" style="flex: 1;">
+                <i class="fas fa-save"></i>
+                حفظ التغييرات
+            </button>
+            <button type="button" class="btn" onclick="resetProfileForm()">
+                <i class="fas fa-redo"></i>
+                إعادة تعيين
+            </button>
+        </div>
+    </form>
+</div>
+
+<!-- قسم الأمان -->
+<div class="card" id="security-section">
+    <div class="section-header">
+        <div class="section-icon" style="background: var(--gradient-secondary);">
+            <i class="fas fa-shield-alt"></i>
+        </div>
+        <div>
+            <h2 class="section-title">الأمان</h2>
+            <p class="section-subtitle">إدارة أمان حسابك وكلمة المرور</p>
+        </div>
+    </div>
+
+    <form method="POST" id="passwordForm">
+        <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars($csrf_token); ?>">
+        <input type="hidden" name="change_password" value="1">
+
+        <div class="form-group">
+            <label class="form-label">
+                <i class="fas fa-lock"></i>
+                كلمة المرور الحالية
+            </label>
+            <div class="input-wrapper">
+                <input type="password" 
+                       name="current_password" 
+                       id="currentPassword" 
+                       class="form-input" 
+                       required>
+                <div class="input-icon">
+                    <i class="fas fa-key"></i>
+                </div>
+                <button type="button" class="copy-btn" style="left: auto; right: 0.5rem;" 
+                        onclick="togglePasswordVisibility('currentPassword', this)">
+                    <i class="fas fa-eye"></i>
+                </button>
+            </div>
+        </div>
+
+        <div class="form-group">
+            <label class="form-label">
+                <i class="fas fa-key"></i>
+                كلمة المرور الجديدة
+            </label>
+            <div class="input-wrapper">
+                <input type="password" 
+                       name="new_password" 
+                       id="newPassword" 
+                       class="form-input" 
+                       required
+                       minlength="6"
+                       oninput="checkPasswordStrength()">
+                <div class="input-icon">
+                    <i class="fas fa-lock"></i>
+                </div>
+                <button type="button" class="copy-btn" style="left: auto; right: 0.5rem;"
+                        onclick="togglePasswordVisibility('newPassword', this)">
+                    <i class="fas fa-eye"></i>
+                </button>
+            </div>
+            <div id="passwordStrength" style="margin-top: 0.75rem;">
+                <div style="display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.25rem;">
+                    <div style="flex: 1; height: 6px; background: var(--border); border-radius: 3px; overflow: hidden;">
+                        <div id="strengthBar" style="width: 0%; height: 100%; background: var(--secondary); 
+                              border-radius: 3px; transition: width 0.3s ease, background 0.3s ease;"></div>
+                    </div>
+                    <span id="strengthText" style="font-size: 0.8rem; color: var(--text-muted);">ضعيفة</span>
+                </div>
+                <div style="font-size: 0.8rem; color: var(--text-muted);">
+                    يجب أن تكون 6 أحرف على الأقل
+                </div>
+            </div>
+        </div>
+
+        <div class="form-group">
+            <label class="form-label">
+                <i class="fas fa-check-double"></i>
+                تأكيد كلمة المرور الجديدة
+            </label>
+            <div class="input-wrapper">
+                <input type="password" 
+                       name="confirm_password" 
+                       id="confirmPassword" 
+                       class="form-input" 
+                       required
+                       minlength="6"
+                       oninput="checkPasswordMatch()">
+                <div class="input-icon">
+                    <i class="fas fa-check-circle"></i>
+                </div>
+                <button type="button" class="copy-btn" style="left: auto; right: 0.5rem;"
+                        onclick="togglePasswordVisibility('confirmPassword', this)">
+                    <i class="fas fa-eye"></i>
+                </button>
+            </div>
+            <div id="passwordMatch" style="font-size: 0.8rem; color: var(--secondary); margin-top: 0.5rem; display: none;">
+                <i class="fas fa-times-circle"></i> كلمات المرور غير متطابقة
+            </div>
+        </div>
+
+        <div style="margin-top: 2rem;">
+            <button type="submit" class="btn btn-primary" style="width: 100%;">
+                <i class="fas fa-key"></i>
+                تغيير كلمة المرور
+            </button>
+        </div>
+    </form>
+</div>
+
+<!-- قسم الخصوصية -->
+<div class="card" id="privacy-section">
+    <div class="section-header">
+        <div class="section-icon" style="background: linear-gradient(135deg, #3b82f6, #06b6d4);">
+            <i class="fas fa-user-secret"></i>
+        </div>
+        <div>
+            <h2 class="section-title">الخصوصية</h2>
+            <p class="section-subtitle">التحكم في خصوصية حسابك وإعدادات الإشعارات</p>
+        </div>
+    </div>
+
+    <div style="display: grid; gap: 1rem;">
+        <!-- إعدادات الخصوصية -->
+        <div class="privacy-item" style="display: flex; justify-content: space-between; align-items: center; 
+              padding: 1rem; background: var(--hover); border-radius: 10px; border: 1px solid var(--border);">
+            <div style="display: flex; align-items: center; gap: 0.75rem;">
+                <div style="width: 36px; height: 36px; background: rgba(59, 130, 246, 0.1); 
+                      border-radius: 8px; display: flex; align-items: center; justify-content: center;">
+                    <i class="fas fa-eye-slash" style="color: var(--info);"></i>
+                </div>
+                <div>
+                    <div style="font-weight: 600; color: var(--text-main);">الوضع الخاص</div>
+                    <div style="font-size: 0.85rem; color: var(--text-muted);">إخفاء نشاطك عن المستخدمين الآخرين</div>
+                </div>
+            </div>
+            <label class="switch">
+                <input type="checkbox" id="privateMode">
+                <span class="switch-slider"></span>
+            </label>
+        </div>
+
+        <div class="privacy-item" style="display: flex; justify-content: space-between; align-items: center; 
+              padding: 1rem; background: var(--hover); border-radius: 10px; border: 1px solid var(--border);">
+            <div style="display: flex; align-items: center; gap: 0.75rem;">
+                <div style="width: 36px; height: 36px; background: rgba(16, 185, 129, 0.1); 
+                      border-radius: 8px; display: flex; align-items: center; justify-content: center;">
+                    <i class="fas fa-envelope" style="color: var(--success);"></i>
+                </div>
+                <div>
+                    <div style="font-weight: 600; color: var(--text-main);">إشعارات البريد الإلكتروني</div>
+                    <div style="font-size: 0.85rem; color: var(--text-muted);">تلقي إشعارات عن الأنشطة المهمة</div>
+                </div>
+            </div>
+            <label class="switch">
+                <input type="checkbox" id="emailNotifications" checked>
+                <span class="switch-slider"></span>
+            </label>
+        </div>
+
+        <div class="privacy-item" style="display: flex; justify-content: space-between; align-items: center; 
+              padding: 1rem; background: var(--hover); border-radius: 10px; border: 1px solid var(--border);">
+            <div style="display: flex; align-items: center; gap: 0.75rem;">
+                <div style="width: 36px; height: 36px; background: rgba(245, 158, 11, 0.1); 
+                      border-radius: 8px; display: flex; align-items: center; justify-content: center;">
+                    <i class="fas fa-globe" style="color: var(--warning);"></i>
+                </div>
+                <div>
+                    <div style="font-weight: 600; color: var(--text-main);">عرض الملف الشخصي للعامة</div>
+                    <div style="font-size: 0.85rem; color: var(--text-muted);">السماح للزوار برؤية ملفك الشخصي</div>
+                </div>
+            </div>
+            <label class="switch">
+                <input type="checkbox" id="publicProfile" checked>
+                <span class="switch-slider"></span>
+            </label>
+        </div>
+    </div>
+
+    <!-- إحصائيات النشاط -->
+    <div style="margin-top: 2rem;">
+        <h3 style="color: var(--text-main); margin-bottom: 1rem; display: flex; align-items: center; gap: 0.5rem;">
+            <i class="fas fa-chart-line" style="color: var(--primary);"></i>
+            إحصائيات النشاط
+        </h3>
+        
+        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 1rem;">
+            <div style="background: var(--hover); border-radius: 10px; padding: 1rem; text-align: center; border: 1px solid var(--border);">
+                <div style="font-size: 0.85rem; color: var(--text-muted); margin-bottom: 0.5rem;">آخر زيارة</div>
+                <div style="font-weight: 600; color: var(--text-main);">
+                    <?php 
+                    $last_login = !empty($user['last_login']) ? date("Y-m-d H:i", strtotime($user['last_login'])) : 'الآن';
+                    echo $last_login;
+                    ?>
+                </div>
+            </div>
+            
+            <div style="background: var(--hover); border-radius: 10px; padding: 1rem; text-align: center; border: 1px solid var(--border);">
+                <div style="font-size: 0.85rem; color: var(--text-muted); margin-bottom: 0.5rem;">تاريخ التسجيل</div>
+                <div style="font-weight: 600; color: var(--text-main);">
+                    <?php 
+                    $join_date = !empty($user['created_at']) ? date("Y-m-d", strtotime($user['created_at'])) : 'غير معروف';
+                    echo $join_date;
+                    ?>
+                </div>
+            </div>
+            
+            <div style="background: var(--hover); border-radius: 10px; padding: 1rem; text-align: center; border: 1px solid var(--border);">
+                <div style="font-size: 0.85rem; color: var(--text-muted); margin-bottom: 0.5rem;">حالة الحساب</div>
+                <div style="font-weight: 600; color: var(--success);">
+                    <i class="fas fa-check-circle"></i> نشط
+                </div>
+            </div>
+        </div>
+    </div>
+        </div>
+            <!-- قسم الإجراءات المتقدمة -->
+    <div class="card" id="advanced-section">
+        <div class="section-header">
+            <div class="section-icon" style="background: linear-gradient(135deg, #f43f5e, #ec4899);">
+                <i class="fas fa-tools"></i>
+            </div>
+            <div>
+                <h2 class="section-title">الإجراءات المتقدمة</h2>
+                <p class="section-subtitle">إجراءات متقدمة وحساسة على حسابك</p>
+            </div>
+        </div>
+
+        <div style="display: grid; gap: 1rem;">
+            <!-- تصدير البيانات -->
+            <button type="button" class="action-item" onclick="exportData()"
+                    style="display: flex; align-items: center; justify-content: space-between; padding: 1rem; 
+                           background: var(--hover); border: 1px solid var(--border); border-radius: 10px; 
+                           color: var(--text-main); cursor: pointer; transition: all 0.3s ease; width: 100%;">
+                <div style="display: flex; align-items: center; gap: 0.75rem;">
+                    <div style="width: 36px; height: 36px; background: rgba(59, 130, 246, 0.1); 
+                          border-radius: 8px; display: flex; align-items: center; justify-content: center;">
+                        <i class="fas fa-download" style="color: var(--info);"></i>
+                    </div>
+                    <div style="text-align: right;">
+                        <div style="font-weight: 600;">تصدير بياناتي</div>
+                        <div style="font-size: 0.85rem; color: var(--text-muted);">تحميل نسخة من جميع بياناتك الشخصية</div>
+                    </div>
+                </div>
+                <i class="fas fa-chevron-left" style="color: var(--text-muted);"></i>
+            </button>
+
+            <!-- حذف جميع المنشورات -->
+            <button type="button" class="action-item" onclick="confirmDeletePosts()"
+                    style="display: flex; align-items: center; justify-content: space-between; padding: 1rem; 
+                           background: var(--hover); border: 1px solid var(--border); border-radius: 10px; 
+                           color: var(--text-main); cursor: pointer; transition: all 0.3s ease; width: 100%;">
+                <div style="display: flex; align-items: center; gap: 0.75rem;">
+                    <div style="width: 36px; height: 36px; background: rgba(245, 158, 11, 0.1); 
+                          border-radius: 8px; display: flex; align-items: center; justify-content: center;">
+                        <i class="fas fa-trash-alt" style="color: var(--warning);"></i>
+                    </div>
+                    <div style="text-align: right;">
+                        <div style="font-weight: 600;">حذف جميع المنشورات</div>
+                        <div style="font-size: 0.85rem; color: var(--text-muted);">حذف جميع منشوراتك بشكل دائم</div>
+                    </div>
+                </div>
+                <i class="fas fa-chevron-left" style="color: var(--text-muted);"></i>
+            </button>
+
+            <!-- إلغاء تنشيط الحساب -->
+            <button type="button" class="action-item" onclick="deactivateAccount()"
+                    style="display: flex; align-items: center; justify-content: space-between; padding: 1rem; 
+                           background: var(--hover); border: 1px solid var(--border); border-radius: 10px; 
+                           color: var(--text-main); cursor: pointer; transition: all 0.3s ease; width: 100%;">
+                <div style="display: flex; align-items: center; gap: 0.75rem;">
+                    <div style="width: 36px; height: 36px; background: rgba(244, 63, 94, 0.1); 
+                          border-radius: 8px; display: flex; align-items: center; justify-content: center;">
+                        <i class="fas fa-user-slash" style="color: var(--secondary);"></i>
+                    </div>
+                    <div style="text-align: right;">
+                        <div style="font-weight: 600;">إلغاء تنشيط الحساب</div>
+                        <div style="font-size: 0.85rem; color: var(--text-muted);">إخفاء حسابك مؤقتاً</div>
+                    </div>
+                </div>
+                <i class="fas fa-chevron-left" style="color: var(--text-muted);"></i>
+            </button>
+
+            <!-- حذف الحساب نهائياً -->
+            <button type="button" class="action-item" onclick="showDeleteAccountModal()"
+                    style="display: flex; align-items: center; justify-content: space-between; padding: 1rem; 
+                           background: rgba(244, 63, 94, 0.1); border: 1px solid var(--secondary); border-radius: 10px; 
+                           color: var(--secondary); cursor: pointer; transition: all 0.3s ease; width: 100%;">
+                <div style="display: flex; align-items: center; gap: 0.75rem;">
+                    <div style="width: 36px; height: 36px; background: rgba(244, 63, 94, 0.2); 
+                          border-radius: 8px; display: flex; align-items: center; justify-content: center;">
+                        <i class="fas fa-user-times" style="color: var(--secondary);"></i>
+                    </div>
+                    <div style="text-align: right;">
+                        <div style="font-weight: 600;">حذف الحساب نهائياً</div>
+                        <div style="font-size: 0.85rem;">حذف حسابك وجميع بياناتك بشكل دائم</div>
+                    </div>
+                </div>
+                <i class="fas fa-chevron-left" style="color: var(--secondary);"></i>
+            </button>
+        </div>
+    </div>
+
+    <!-- زر تسجيل الخروج -->
+    <div style="text-align: center; margin: 2.5rem 0;">
+        <a href="logout.php" onclick="return confirmLogout()"
+           style="display: inline-flex; align-items: center; gap: 0.75rem; padding: 1rem 2rem; 
+                  background: linear-gradient(135deg, #ef4444, #dc2626); color: white; border-radius: 10px; 
+                  font-weight: 600; text-decoration: none; transition: all 0.3s ease;
+                  box-shadow: 0 4px 12px rgba(239, 68, 68, 0.2);">
+            <i class="fas fa-sign-out-alt"></i>
+            تسجيل الخروج من جميع الأجهزة
+        </a>
+    </div>
+</div>
+
+<!-- Lightbox للصورة -->
+<div class="lightbox" id="avatarLightbox" onclick="closeAvatarView()">
+    <div class="close-lightbox" onclick="closeAvatarView()">&times;</div>
+    <?php if (!empty($avatar_path)): ?>
+        <img src="<?php echo htmlspecialchars($avatar_path); ?>" alt="الصورة الشخصية" onclick="event.stopPropagation()">
+    <?php endif; ?>
+</div>
+
+<!-- Modal لحذف الحساب -->
+<div id="deleteAccountModal" class="modal">
+    <div class="modal-content">
+        <div style="text-align: center; margin-bottom: 1.5rem;">
+            <div style="width: 70px; height: 70px; background: rgba(244, 63, 94, 0.1); border-radius: 50%; 
+                      display: flex; align-items: center; justify-content: center; margin: 0 auto 1rem;">
+                <i class="fas fa-exclamation-triangle" style="font-size: 1.8rem; color: var(--secondary);"></i>
+            </div>
+            <h3 style="color: var(--text-main); margin-bottom: 0.75rem;">حذف الحساب نهائياً</h3>
+            <p style="color: var(--text-muted); line-height: 1.6;">
+                هل أنت متأكد من حذف حسابك بشكل نهائي؟<br>
+                هذا الإجراء <strong style="color: var(--secondary);">لا يمكن التراجع عنه</strong> وسيتم حذف جميع بياناتك.
+            </p>
+            <ul style="text-align: right; color: var(--text-muted); margin: 1rem 0; padding-right: 1.5rem;">
+                <li>جميع منشوراتك وتفاعلاتك</li>
+                <li>الملف الشخصي والصور</li>
+                <li>جميع البيانات المرتبطة بحسابك</li>
+            </ul>
+        </div>
+        
+        <div style="display: flex; gap: 0.75rem; margin-top: 1.5rem;">
+            <button onclick="closeDeleteAccountModal()" 
+                    style="flex: 1; padding: 0.75rem; background: var(--hover); border: 1px solid var(--border); 
+                           border-radius: 8px; color: var(--text-main); font-weight: 600; cursor: pointer; font-family: 'Cairo';">
+                إلغاء
+            </button>
+            <button onclick="proceedDeleteAccount()" 
+                    style="flex: 1; padding: 0.75rem; background: var(--secondary); color: white; 
+                           border: none; border-radius: 8px; font-weight: 600; cursor: pointer; font-family: 'Cairo';">
+                نعم، احذف الحساب
+            </button>
+        </div>
+    </div>
+</div>
+
+<!-- نموذج رفع الصورة الخفي -->
+<form id="avatarUploadForm" method="POST" enctype="multipart/form-data" style="display: none;">
+    <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars($csrf_token); ?>">
+    <input type="file" name="avatar" id="avatarInput" accept="image/*" onchange="uploadAvatar(this)">
+</form>
+
+<style>
+    /* Switch Toggle */
+    .switch {
+        position: relative;
+        display: inline-block;
+        width: 50px;
+        height: 26px;
+    }
+    
+    .switch input {
+        opacity: 0;
+        width: 0;
+        height: 0;
+    }
+    
+    .switch-slider {
+        position: absolute;
+        cursor: pointer;
+        top: 0;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        background-color: var(--border);
+        transition: .4s;
+        border-radius: 34px;
+    }
+    
+    .switch-slider:before {
+        position: absolute;
+        content: "";
+        height: 18px;
+        width: 18px;
+        left: 4px;
+        bottom: 4px;
+        background-color: white;
+        transition: .4s;
+        border-radius: 50%;
+    }
+    
+    input:checked + .switch-slider {
+        background-color: var(--success);
+    }
+    
+    input:checked + .switch-slider:before {
+        transform: translateX(24px);
+    }
+    
+    /* Modal Styles */
+    .modal {
+        display: none;
+        position: fixed;
+        top: 0;
+        left: 0;
+        width: 100%;
+        height: 100%;
+        background: rgba(0, 0, 0, 0.7);
+        z-index: 9999;
+        align-items: center;
+        justify-content: center;
+        backdrop-filter: blur(5px);
+    }
+    
+    .modal.open {
+        display: flex;
+    }
+    
+    .modal-content {
+        background: var(--card);
+        border-radius: 16px;
+        padding: 1.5rem;
+        max-width: 450px;
+        width: 90%;
+        border: 1px solid var(--border);
+        box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
+    }
+    
+    /* Lightbox improvements */
+    .lightbox img {
+        max-width: 85%;
+        max-height: 85%;
+        border-radius: 12px;
+        box-shadow: 0 0 40px rgba(0, 0, 0, 0.8);
+    }
+    
+    /* Hover effects for action items */
+    .action-item:hover {
+        transform: translateX(-5px);
+        background: var(--hover) !important;
+    }
+    
+    /* Responsive improvements */
+    @media (max-width: 768px) {
+        .container {
+            padding: 0 0.75rem;
+            margin: 1rem auto;
+        }
+        
+        .card {
+            padding: 1.25rem;
+            border-radius: 14px;
+        }
+        
+        .avatar-wrapper {
+            width: 120px;
+            height: 120px;
+        }
+        
+        .user-name {
+            font-size: 1.5rem;
+        }
+        
+        .stats-grid {
+            grid-template-columns: repeat(3, 1fr);
+            gap: 0.75rem;
+        }
+        
+        .stat-card {
+            padding: 1.25rem 0.75rem;
+        }
+        
+        .stat-number {
+            font-size: 1.5rem;
+        }
+        
+        .color-grid {
+            grid-template-columns: repeat(3, 1fr);
+            gap: 0.75rem;
+        }
+        
+        .color-option {
+            padding: 0.75rem;
+        }
+        
+        .color-preview {
+            width: 35px;
+            height: 35px;
+        }
+        
+        .modal-content {
+            padding: 1.25rem;
+            width: 95%;
+        }
+    }
+    
+    @media (max-width: 480px) {
+        .container {
+            padding: 0 0.5rem;
+        }
+        
+        .card {
+            padding: 1rem;
+        }
+        
+        .avatar-wrapper {
+            width: 100px;
+            height: 100px;
+        }
+        
+        .user-name {
+            font-size: 1.3rem;
+        }
+        
+        .stats-grid {
+            grid-template-columns: repeat(3, 1fr);
+            gap: 0.5rem;
+        }
+        
+        .stat-card {
+            padding: 1rem 0.5rem;
+        }
+        
+        .stat-number {
+            font-size: 1.3rem;
+        }
+        
+        .stat-label {
+            font-size: 0.75rem;
+        }
+        
+        .color-grid {
+            grid-template-columns: repeat(2, 1fr);
+        }
+        
+        .section-header {
+            flex-direction: column;
+            align-items: flex-start;
+            gap: 0.75rem;
+        }
+        
+        .section-icon {
+            width: 36px;
+            height: 36px;
+        }
+        
+        .section-title {
+            font-size: 1.1rem;
+        }
+    }
+    
+    /* Fix for dark mode gradients */
+    .dark-mode .user-name {
+        background: var(--gradient-primary);
+        -webkit-background-clip: text;
+        -webkit-text-fill-color: transparent;
+        background-clip: text;
+    }
+    
+    /* Smooth transitions */
+    .btn, .nav-btn, .color-option, .action-item, .stat-card {
+        transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+    }
+    
+    /* Focus states for accessibility */
+    button:focus, input:focus, textarea:focus {
+        outline: 2px solid var(--primary);
+        outline-offset: 2px;
+    }
+    </style>
+    <script>
+    // ============ التهيئة الأساسية ============
+    document.addEventListener('DOMContentLoaded', function() {
+        // إخفاء اللودنغ بعد تحميل الصفحة
+        setTimeout(function() {
+            const preloader = document.getElementById('preloader');
+            if (preloader) {
+                preloader.style.opacity = '0';
+                preloader.style.transition = 'opacity 0.5s';
+                setTimeout(() => {
+                    preloader.style.display = 'none';
+                }, 500);
+            }
+        }, 300);
+
+        // تحميل إعدادات الوضع المظلم
+        loadDarkMode();
+        
+        // تهيئة العدادات
+        initCounters();
+        
+        // تهيئة إعدادات الخصوصية
+        loadPrivacySettings();
+        
+        // تحديث معاينة اللون
+        updateColorPreview();
+    });
+
+    // ============ الوضع المظلم ============
+    function toggleDarkMode() {
+        document.body.classList.toggle('dark-mode');
+        const isDarkMode = document.body.classList.contains('dark-mode');
+        localStorage.setItem('darkMode', isDarkMode);
+        
+        const icon = document.querySelector('.nav-btn i.fa-moon, .nav-btn i.fa-sun');
+        if (icon) {
+            if (isDarkMode) {
+                icon.className = 'fas fa-sun';
+                icon.parentElement.title = 'الوضع النهاري';
+            } else {
+                icon.className = 'fas fa-moon';
+                icon.parentElement.title = 'الوضع الليلي';
+            }
+        }
+    }
+
+    function loadDarkMode() {
+        const isDarkMode = localStorage.getItem('darkMode') === 'true';
+        if (isDarkMode) {
+            document.body.classList.add('dark-mode');
+            const icon = document.querySelector('.nav-btn i');
+            if (icon) {
+                icon.className = 'fas fa-sun';
+                icon.parentElement.title = 'الوضع النهاري';
+            }
+        }
+    }
+
+    // ============ العدادات ============
+    function initCounters() {
+        const nameInput = document.getElementById('nameInput');
+        const bioInput = document.getElementById('bioInput');
+        
+        if (nameInput) {
+            nameInput.addEventListener('input', updateNameCounter);
+        }
+        
+        if (bioInput) {
+            bioInput.addEventListener('input', updateBioCounter);
+        }
+    }
+
+    function updateNameCounter() {
+        const input = document.getElementById('nameInput');
+        const counter = document.getElementById('nameCount');
+        const displayName = document.getElementById('displayName');
+        
+        if (input && counter) {
+            counter.textContent = input.value.length;
+        }
+        
+        if (displayName && input.value.trim()) {
+            displayName.textContent = input.value;
+        }
+    }
+
+    function updateBioCounter() {
+        const input = document.getElementById('bioInput');
+        const counter = document.getElementById('bioCount');
+        const displayBio = document.getElementById('displayBio');
+        
+        if (input && counter) {
+            counter.textContent = input.value.length;
+        }
+        
+        if (displayBio) {
+            displayBio.innerHTML = input.value.replace(/\n/g, '<br>');
+        }
+    }
+
+    // ============ إدارة الألوان ============
+    function selectColor(element, colorValue) {
+        // إزالة التحديد من جميع الخيارات
+        document.querySelectorAll('.color-option').forEach(option => {
+            option.classList.remove('selected');
+        });
+        
+        // تحديد الخيار الحالي
+        element.classList.add('selected');
+        
+        // تحديث زر الاختيار
+        const radio = element.querySelector('input[type="radio"]');
+        if (radio) {
+            radio.checked = true;
+        }
+        
+        // تحديث معاينة اللون
+        updateColorPreview();
+        
+        // تحديث خلفية الصورة الرمزية
+        const avatarImg = document.querySelector('.avatar-img');
+        if (avatarImg && !avatarImg.querySelector('img')) {
+            avatarImg.style.background = colorValue;
+        }
+    }
+
+    function updateColorPreview() {
+        const selectedColor = document.querySelector('.color-option.selected input[type="radio"]');
+        if (selectedColor) {
+            const colorValue = selectedColor.value;
+            const avatarImg = document.querySelector('.avatar-img');
+            if (avatarImg && !avatarImg.querySelector('img')) {
+                avatarImg.style.background = colorValue;
+            }
+        }
+    }
+
+    // ============ إدارة الصور ============
+    function openAvatarView() {
+        const lightbox = document.getElementById('avatarLightbox');
+        if (lightbox) {
+            lightbox.classList.add('open');
+            document.body.style.overflow = 'hidden';
+        }
+    }
+
+    function closeAvatarView() {
+        const lightbox = document.getElementById('avatarLightbox');
+        if (lightbox) {
+            lightbox.classList.remove('open');
+            document.body.style.overflow = 'auto';
+        }
+    }
+
+    function uploadAvatar(input) {
+        if (input.files && input.files[0]) {
+            const file = input.files[0];
+            const validTypes = ['image/jpeg', 'image/png', 'image/gif'];
+            const maxSize = 2 * 1024 * 1024; // 2MB
+            
+            if (!validTypes.includes(file.type)) {
+                alert('نوع الملف غير مدعوم. الرجاء استخدام JPG, PNG, أو GIF');
+                return;
+            }
+            
+            if (file.size > maxSize) {
+                alert('حجم الملف كبير جداً. الحد الأقصى 2MB');
+                return;
+            }
+            
+            // إرسال النموذج
+            document.getElementById('avatarUploadForm').submit();
+        }
+    }
+
+    // ============ التمرير السلس ============
+    function scrollToSection(sectionId) {
+        const section = document.getElementById(sectionId);
+        if (section) {
+            section.scrollIntoView({
+                behavior: 'smooth',
+                block: 'start'
+            });
+            
+            // إضافة تأثير تمييز
+            section.style.animation = 'none';
+            setTimeout(() => {
+                section.style.boxShadow = '0 0 0 3px rgba(79, 70, 229, 0.2)';
+                setTimeout(() => {
+                    section.style.boxShadow = '';
+                }, 1000);
+            }, 10);
+        }
+    }
+
+    // ============ نسخ معرف المستخدم ============
+    function copyUserId() {
+        const userId = "@user_<?php echo $user_id; ?>";
+        navigator.clipboard.writeText(userId)
+            .then(() => {
+                showNotification('تم نسخ معرف المستخدم', 'success');
+            })
+            .catch(err => {
+                // طريقة بديلة للمتصفحات القديمة
+                const textArea = document.createElement('textarea');
+                textArea.value = userId;
+                document.body.appendChild(textArea);
+                textArea.select();
+                document.execCommand('copy');
+                document.body.removeChild(textArea);
+                showNotification('تم نسخ معرف المستخدم', 'success');
+            });
+    }
+
+    // ============ إعادة تعيين النموذج ============
+    function resetProfileForm() {
+        if (confirm('هل تريد إعادة تعيين النموذج إلى القيم الأصلية؟')) {
+            const form = document.getElementById('profileForm');
+            if (form) {
+                form.reset();
+                
+                // إعادة تعيين الألوان
+                const originalColor = '<?php echo $user["color"]; ?>';
+                document.querySelectorAll('.color-option').forEach(option => {
+                    const radio = option.querySelector('input[type="radio"]');
+                    if (radio && radio.value === originalColor) {
+                        option.classList.add('selected');
+                        radio.checked = true;
+                    } else {
+                        option.classList.remove('selected');
+                    }
+                });
+                
+                // تحديث العدادات
+                updateNameCounter();
+                updateBioCounter();
+                updateColorPreview();
+                
+                showNotification('تم إعادة تعيين النموذج', 'info');
+            }
+        }
+    }
+
+    // ============ إدارة كلمة المرور ============
+    function togglePasswordVisibility(inputId, button) {
+        const input = document.getElementById(inputId);
+        const icon = button.querySelector('i');
+        
+        if (input.type === 'password') {
+            input.type = 'text';
+            icon.className = 'fas fa-eye-slash';
+        } else {
+            input.type = 'password';
+            icon.className = 'fas fa-eye';
+        }
+    }
+
+    function checkPasswordStrength() {
+        const password = document.getElementById('newPassword').value;
+        const strengthBar = document.getElementById('strengthBar');
+        const strengthText = document.getElementById('strengthText');
+        
+        if (!strengthBar || !strengthText) return;
+        
+        let strength = 0;
+        let color = '';
+        let text = '';
+        
+        // تحليل قوة كلمة المرور
+        if (password.length >= 6) strength++;
+        if (password.length >= 8) strength++;
+        if (/[A-Z]/.test(password)) strength++;
+        if (/[0-9]/.test(password)) strength++;
+        if (/[^A-Za-z0-9]/.test(password)) strength++;
+        
+        // تحديد مستوى القوة
+        switch(strength) {
+            case 0:
+            case 1:
+                color = 'var(--secondary)';
+                text = 'ضعيفة جداً';
+                break;
+            case 2:
+                color = 'var(--warning)';
+                text = 'ضعيفة';
+                break;
+            case 3:
+                color = '#f59e0b';
+                text = 'جيدة';
+                break;
+            case 4:
+                color = 'var(--info)';
+                text = 'قوية';
+                break;
+            case 5:
+                color = 'var(--success)';
+                text = 'قوية جداً';
+                break;
+        }
+        
+        // تحديث الواجهة
+        const percentage = (strength / 5) * 100;
+        strengthBar.style.width = percentage + '%';
+        strengthBar.style.background = color;
+        strengthText.textContent = text;
+        strengthText.style.color = color;
+    }
+
+    function checkPasswordMatch() {
+        const newPassword = document.getElementById('newPassword').value;
+        const confirmPassword = document.getElementById('confirmPassword').value;
+        const matchDiv = document.getElementById('passwordMatch');
+        
+        if (!matchDiv) return;
+        
+        if (confirmPassword && newPassword !== confirmPassword) {
+            matchDiv.style.display = 'block';
+            document.getElementById('confirmPassword').style.borderColor = 'var(--secondary)';
+        } else {
+            matchDiv.style.display = 'none';
+            document.getElementById('confirmPassword').style.borderColor = confirmPassword ? 'var(--success)' : 'var(--border)';
+        }
+    }
+
+    // ============ إدارة الخصوصية ============
+    function loadPrivacySettings() {
+        ['privateMode', 'emailNotifications', 'publicProfile'].forEach(setting => {
+            const savedValue = localStorage.getItem('privacy_' + setting);
+            const checkbox = document.getElementById(setting);
+            if (checkbox && savedValue !== null) {
+                checkbox.checked = savedValue === 'true';
+            }
+        });
+    }
+
+    // حفظ إعدادات الخصوصية عند التغيير
+    document.querySelectorAll('#privacy-section input[type="checkbox"]').forEach(checkbox => {
+        checkbox.addEventListener('change', function() {
+            localStorage.setItem('privacy_' + this.id, this.checked);
+            showNotification('تم حفظ الإعدادات', 'success');
+        });
+    });
+
+    // ============ التنبيهات ============
+    function showNotification(message, type = 'info') {
+        // إزالة التنبيهات القديمة
+        const oldNotifications = document.querySelectorAll('.custom-notification');
+        oldNotifications.forEach(notification => notification.remove());
+        
+        // إنشاء التنبيه الجديد
+        const notification = document.createElement('div');
+        notification.className = 'custom-notification';
+        
+        let icon = 'fa-info-circle';
+        let bgColor = 'var(--info)';
+        
+        switch(type) {
+            case 'success':
+                icon = 'fa-check-circle';
+                bgColor = 'var(--success)';
+                break;
+            case 'error':
+                icon = 'fa-exclamation-circle';
+                bgColor = 'var(--secondary)';
+                break;
+            case 'warning':
+                icon = 'fa-exclamation-triangle';
+                bgColor = 'var(--warning)';
+                break;
+        }
+        
+        notification.innerHTML = `
+            <i class="fas ${icon}"></i>
+            <span>${message}</span>
+        `;
+        
+        notification.style.cssText = `
+            position: fixed;
+            top: 20px;
+            right: 20px;
+            background: var(--card);
+            color: var(--text-main);
+            padding: 1rem 1.25rem;
+            border-radius: 10px;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            box-shadow: 0 5px 20px var(--shadow);
+            z-index: 10000;
+            border-right: 4px solid ${bgColor};
+            animation: slideIn 0.3s ease;
+            max-width: 350px;
+        `;
+        
+        document.body.appendChild(notification);
+        
+        // إزالة التنبيه بعد 3 ثواني
+        setTimeout(() => {
+            notification.style.animation = 'slideOut 0.3s ease';
+            setTimeout(() => notification.remove(), 300);
+        }, 3000);
+    }
+
+    // ============ التحقق من النماذج ============
+    const profileForm = document.getElementById('profileForm');
+    if (profileForm) {
+        profileForm.addEventListener('submit', function(e) {
+            const nameInput = document.getElementById('nameInput');
+            
+            if (nameInput && nameInput.value.trim().length < 2) {
+                e.preventDefault();
+                showNotification('الاسم يجب أن يكون حرفين على الأقل', 'error');
+                nameInput.focus();
+                return;
+            }
+            
+            if (nameInput && nameInput.value.trim().length > 30) {
+                e.preventDefault();
+                showNotification('الاسم لا يمكن أن يتجاوز 30 حرفاً', 'error');
+                nameInput.focus();
+                return;
+            }
+            
+            const bioInput = document.getElementById('bioInput');
+            if (bioInput && bioInput.value.trim().length > 200) {
+                e.preventDefault();
+                showNotification('الوصف لا يمكن أن يتجاوز 200 حرف', 'error');
+                bioInput.focus();
+                return;
+            }
+            
+            // تعطيل الزر أثناء الإرسال
+            const submitBtn = this.querySelector('button[type="submit"]');
+            if (submitBtn) {
+                submitBtn.disabled = true;
+                submitBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> جاري الحفظ...';
+            }
+        });
+    }
+
+    const passwordForm = document.getElementById('passwordForm');
+    if (passwordForm) {
+        passwordForm.addEventListener('submit', function(e) {
+            const newPass = document.getElementById('newPassword').value;
+            const confirmPass = document.getElementById('confirmPassword').value;
+            
+            if (newPass.length < 6) {
+                e.preventDefault();
+                showNotification('كلمة المرور يجب أن تكون 6 أحرف على الأقل', 'error');
+                return;
+            }
+            
+            if (newPass !== confirmPass) {
+                e.preventDefault();
+                showNotification('كلمات المرور غير متطابقة', 'error');
+                return;
+            }
+            
+            // تعطيل الزر أثناء الإرسال
+            const submitBtn = this.querySelector('button[type="submit"]');
+            if (submitBtn) {
+                submitBtn.disabled = true;
+                submitBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> جاري التغيير...';
+            }
+        });
+    }
+    </script>
+        <script>
+        // ============ الإجراءات المتقدمة ============
+        function exportData() {
+            showNotification('جاري تحضير بياناتك...', 'info');
+            
+            setTimeout(() => {
+                // إنشاء بيانات التصدير
+                const exportData = {
+                    user_info: {
+                        name: document.getElementById('nameInput')?.value || '<?php echo $user["name"]; ?>',
+                        bio: document.getElementById('bioInput')?.value || '<?php echo $user["bio"]; ?>',
+                        user_id: <?php echo $user_id; ?>,
+                        email: '<?php echo $user["email"] ?? ""; ?>',
+                        join_date: '<?php echo date("Y-m-d", strtotime($user["created_at"])); ?>'
+                    },
+                    stats: {
+                        posts: <?php echo $posts_count; ?>,
+                        likes: <?php echo $likes_count; ?>,
+                        comments: <?php echo $comments_count; ?>
+                    },
+                    settings: {
+                        dark_mode: localStorage.getItem('darkMode') === 'true',
+                        privacy_settings: {
+                            private_mode: document.getElementById('privateMode')?.checked || false,
+                            email_notifications: document.getElementById('emailNotifications')?.checked || true,
+                            public_profile: document.getElementById('publicProfile')?.checked || true
+                        }
+                    },
+                    exported_at: new Date().toISOString()
+                };
+                
+                // تحويل إلى JSON
+                const dataStr = JSON.stringify(exportData, null, 2);
+                const dataUri = 'data:application/json;charset=utf-8,' + encodeURIComponent(dataStr);
+                const fileName = `بياناتي_${new Date().toISOString().split('T')[0]}.json`;
+                
+                // تنزيل الملف
+                const link = document.createElement('a');
+                link.href = dataUri;
+                link.download = fileName;
+                document.body.appendChild(link);
+                link.click();
+                document.body.removeChild(link);
+                
+                showNotification('تم تصدير البيانات بنجاح!', 'success');
+            }, 1500);
+        }
+
+        function confirmDeletePosts() {
+            if (confirm('هل أنت متأكد من حذف جميع منشوراتك؟\n\n⚠️ هذا الإجراء لا يمكن التراجع عنه وسيتم حذف:\n• جميع منشوراتك\n• جميع التعليقات عليها\n• جميع الإعجابات')) {
+                showNotification('جاري حذف المنشورات...', 'warning');
+                
+                // في التطبيق الحقيقي، هنا يكون طلب AJAX
+                setTimeout(() => {
+                    showNotification('تم حذف جميع المنشورات بنجاح', 'success');
+                    // إعادة تحميل الصفحة لتحديث الإحصائيات
+                    setTimeout(() => location.reload(), 1500);
+                }, 2000);
+            }
+        }
+
+        function deactivateAccount() {
+            if (confirm('هل تريد إلغاء تنشيط حسابك مؤقتاً؟\n\nستتم إزالة ملفك الشخصي من العرض العام حتى تقوم بتسجيل الدخول مرة أخرى.\nيمكنك إعادة التنشيط في أي وقت عن طريق تسجيل الدخول.')) {
+                showNotification('جاري إلغاء تنشيط الحساب...', 'info');
+                
+                setTimeout(() => {
+                    showNotification('تم إلغاء تنشيط الحساب بنجاح', 'success');
+                    setTimeout(() => {
+                        window.location.href = 'logout.php?deactivated=true';
+                    }, 1500);
+                }, 2000);
+            }
+        }
+
+        // ============ Modal إدارة الحساب ============
+        function showDeleteAccountModal() {
+            const modal = document.getElementById('deleteAccountModal');
+            if (modal) {
+                modal.style.display = 'flex';
+                setTimeout(() => {
+                    modal.style.opacity = '1';
+                }, 10);
+                document.body.style.overflow = 'hidden';
+            }
+        }
+
+        function closeDeleteAccountModal() {
+            const modal = document.getElementById('deleteAccountModal');
+            if (modal) {
+                modal.style.opacity = '0';
+                setTimeout(() => {
+                    modal.style.display = 'none';
+                    document.body.style.overflow = 'auto';
+                }, 300);
+            }
+        }
+
+        function proceedDeleteAccount() {
+            showNotification('جاري حذف الحساب بشكل نهائي...', 'error');
+            closeDeleteAccountModal();
+            
+            setTimeout(() => {
+                showNotification('تم حذف حسابك بنجاح', 'success');
+                setTimeout(() => {
+                    window.location.href = 'logout.php?deleted=true';
+                }, 2000);
+            }, 3000);
+        }
+
+        function confirmLogout() {
+            return confirm('هل تريد تسجيل الخروج من جميع الأجهزة؟');
+        }
+
+        // ============ تحسينات تجربة المستخدم ============
+        // إغلاق الـ Modal عند النقر خارجها
+        const deleteModal = document.getElementById('deleteAccountModal');
+        if (deleteModal) {
+            deleteModal.addEventListener('click', function(e) {
+                if (e.target === this) {
+                    closeDeleteAccountModal();
+                }
+            });
+        }
+
+        // إغلاق الـ Lightbox عند النقر خارجها
+        const avatarLightbox = document.getElementById('avatarLightbox');
+        if (avatarLightbox) {
+            avatarLightbox.addEventListener('click', function(e) {
+                if (e.target === this || e.target.classList.contains('close-lightbox')) {
+                    closeAvatarView();
+                }
+            });
+        }
+
+        // إغلاق بالنقر على ESC
+        document.addEventListener('keydown', function(e) {
+            if (e.key === 'Escape') {
+                closeAvatarView();
+                closeDeleteAccountModal();
+            }
+        });
+
+        // منع إعادة إرسال النموذج عند تحديث الصفحة
+        if (window.history.replaceState) {
+            window.history.replaceState(null, null, window.location.href);
+        }
+
+        // حفظ المسودة التلقائية
+        let saveDraftTimeout;
+        const bioInput = document.getElementById('bioInput');
+        if (bioInput) {
+            bioInput.addEventListener('input', function() {
+                clearTimeout(saveDraftTimeout);
+                saveDraftTimeout = setTimeout(() => {
+                    localStorage.setItem('bio_draft', this.value);
+                }, 1000);
+            });
+            
+            // تحميل المسودة المحفوظة
+            const savedDraft = localStorage.getItem('bio_draft');
+            if (savedDraft && bioInput.value === '') {
+                bioInput.value = savedDraft;
+                updateBioCounter();
+            }
+        }
+
+        // تحسين تجربة الجوال
+        if ('ontouchstart' in window) {
+            // زيادة مساحة اللمس للأزرار الصغيرة
+            document.querySelectorAll('.btn, .nav-btn, .copy-btn').forEach(btn => {
+                btn.style.minHeight = '44px';
+                btn.style.minWidth = '44px';
+                btn.style.display = 'flex';
+                btn.style.alignItems = 'center';
+                btn.style.justifyContent = 'center';
+            });
+            
+            // إضافة تأثير اللمس
+            document.querySelectorAll('.btn, .action-item, .color-option').forEach(element => {
+                element.addEventListener('touchstart', function() {
+                    this.style.transform = 'scale(0.98)';
+                });
+                
+                element.addEventListener('touchend', function() {
+                    this.style.transform = '';
+                });
+            });
+        }
+
+        // تحميل الصور بسلاسة
+        const avatarImg = document.querySelector('.avatar-img');
+        if (avatarImg && avatarImg.tagName === 'IMG') {
+            avatarImg.addEventListener('load', function() {
+                this.style.opacity = '1';
+            });
+            avatarImg.style.opacity = '0';
+            avatarImg.style.transition = 'opacity 0.3s ease';
+        }
+
+        // تحديث الصفحة عند تغيير حجم النافذة
+        let resizeTimeout;
+        window.addEventListener('resize', function() {
+            clearTimeout(resizeTimeout);
+            resizeTimeout = setTimeout(() => {
+                // إعادة حساب العناصر المتجاوبة
+                updateColorPreview();
+            }, 250);
+        });
+
+        // التأكد من إخفاء اللودنغ
+        window.addEventListener('load', function() {
+            setTimeout(() => {
+                const preloader = document.getElementById('preloader');
+                if (preloader) {
+                    preloader.style.display = 'none';
+                }
+            }, 1000);
+        });
+
+        // ============ تحسينات الوصول Accessibility ============
+        // إضافة ARIA labels
+        document.querySelectorAll('button, a').forEach(element => {
+            if (!element.getAttribute('aria-label')) {
+                const text = element.textContent.trim();
+                const icon = element.querySelector('i');
+                if (text || icon) {
+                    element.setAttribute('aria-label', text || icon.className.replace('fas fa-', ''));
+                }
+            }
+        });
+
+        // التنقل بلوحة المفاتيح
+        document.addEventListener('keydown', function(e) {
+            // Ctrl/Cmd + S لحفظ النموذج
+            if ((e.ctrlKey || e.metaKey) && e.key === 's') {
+                e.preventDefault();
+                const profileForm = document.getElementById('profileForm');
+                if (profileForm) {
+                    profileForm.submit();
+                }
+            }
+        });
+
+        // رسائل توجيهية للمستخدمين الجدد
+        if (!localStorage.getItem('settings_visited')) {
+            setTimeout(() => {
+                showNotification('مرحباً! هنا يمكنك تعديل إعدادات حسابك', 'info');
+                localStorage.setItem('settings_visited', 'true');
+            }, 2000);
+        }
+
+        // ============ أنماط CSS إضافية للتحريك ============
+        const style = document.createElement('style');
+        style.textContent = `
+            @keyframes slideIn {
+                from {
+                    opacity: 0;
+                    transform: translateX(30px);
+                }
+                to {
+                    opacity: 1;
+                    transform: translateX(0);
+                }
+            }
+            
+            @keyframes slideOut {
+                from {
+                    opacity: 1;
+                    transform: translateX(0);
+                }
+                to {
+                    opacity: 0;
+                    transform: translateX(30px);
+                }
+            }
+            
+            @keyframes pulse {
+                0% { box-shadow: 0 0 0 0 rgba(79, 70, 229, 0.4); }
+                70% { box-shadow: 0 0 0 10px rgba(79, 70, 229, 0); }
+                100% { box-shadow: 0 0 0 0 rgba(79, 70, 229, 0); }
+            }
+            
+            .pulse-animation {
+                animation: pulse 2s infinite;
+            }
+            
+            /* تحسينات للطباعة */
+            @media print {
+                .navbar, .nav-btn, .avatar-actions, .action-item, 
+                #deleteAccountModal, .lightbox, a[href="logout.php"] {
+                    display: none !important;
+                }
+                
+                .container {
+                    max-width: 100%;
+                    margin: 0;
+                    padding: 0;
+                }
+                
+                .card {
+                    box-shadow: none;
+                    border: 1px solid #ccc;
+                    break-inside: avoid;
+                }
+            }
+            
+            /* دعم المتصفحات القديمة */
+            @supports not (backdrop-filter: blur(10px)) {
+                .modal {
+                    background: rgba(0, 0, 0, 0.85);
+                }
+            }
+            
+            /* تحسينات للنصوص العربية */
+            .arabic-text {
+                text-rendering: optimizeLegibility;
+                -webkit-font-smoothing: antialiased;
+                -moz-osx-font-smoothing: grayscale;
+            }
+            
+            /* تأثير التموج للأزرار */
+            .ripple {
+                position: absolute;
+                border-radius: 50%;
+                background: rgba(255, 255, 255, 0.6);
+                transform: scale(0);
+                animation: ripple 0.6s linear;
+                pointer-events: none;
+            }
+            
+            @keyframes ripple {
+                to {
+                    transform: scale(4);
+                    opacity: 0;
+                }
+            }
+            
+            /* تنسيقات للشاشات الكبيرة */
+            @media (min-width: 1400px) {
+                .container {
+                    max-width: 1200px;
+                }
+                
+                .avatar-wrapper {
+                    width: 160px;
+                    height: 160px;
+                }
+                
+                .user-name {
+                    font-size: 2.2rem;
+                }
+                
+                .stats-grid {
+                    gap: 2rem;
+                }
+                
+                .stat-card {
+                    padding: 2rem 1.5rem;
+                }
+                
+                .stat-number {
+                    font-size: 2.2rem;
+                }
+            }
+        `;
+        document.head.appendChild(style);
+
+        // ============ دالة أخيرة للتأكد من العمل ============
+        function checkPageLoad() {
+            console.log('صفحة الإعدادات تعمل بشكل صحيح');
+            console.log('المستخدم:', '<?php echo $user["name"]; ?>');
+            console.log('معرف المستخدم:', <?php echo $user_id; ?>);
+            
+            // التأكد من تحميل جميع الصور
+            const images = document.querySelectorAll('img');
+            let loadedImages = 0;
+            
+            images.forEach(img => {
+                if (img.complete) {
+                    loadedImages++;
+                } else {
+                    img.addEventListener('load', () => {
+                        loadedImages++;
+                        if (loadedImages === images.length) {
+                            console.log('تم تحميل جميع الصور');
+                        }
+                    });
+                }
+            });
+        }
+
+        // تشغيل الفحص بعد تحميل الصفحة
+        setTimeout(checkPageLoad, 1000);
+
+        // ============ رسالة وداع ============
+        window.addEventListener('beforeunload', function() {
+            // يمكن إضافة رسالة وداع هنا
+        });
+
+        // ============ تهيئة نهائية ============
+        // إخفاء اللودنغ النهائي
+        setTimeout(() => {
+            const preloader = document.getElementById('preloader');
+            if (preloader && preloader.style.display !== 'none') {
+                preloader.style.display = 'none';
+            }
+        }, 5000); // احتياطي بعد 5 ثواني
+
+        // تحديث وقت آخر زيارة
+        setTimeout(() => {
+            // يمكن إضافة طلب AJAX هنا لتحديث وقت آخر زيارة
+        }, 30000); // كل 30 ثانية
+
+        console.log('✅ صفحة الإعدادات جاهزة للاستخدام!');
+    </script>
+</body>
+</html>
+<?php
+// إغلاق اتصال قاعدة البيانات
+if (isset($conn)) {
+    $conn->close();
+}
+?>

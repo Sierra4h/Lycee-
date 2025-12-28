@@ -1,0 +1,3250 @@
+<?php
+session_start();
+error_reporting(E_ALL);
+ini_set('display_errors', 1);
+
+if (!isset($_SESSION['user_id'])) { 
+    header("Location: index.php"); 
+    exit; 
+}
+
+include 'db.php';
+
+// CSRF حماية
+if (!isset($_SESSION['csrf'])) {
+    $_SESSION['csrf'] = bin2hex(random_bytes(32));
+}
+$csrf_token = $_SESSION['csrf'];
+
+$user_id = $_SESSION['user_id'];
+
+// جلب بيانات المستخدم مرة واحدة فقط
+$stmt = $conn->prepare("SELECT id, name, email, bio, color, avatar, theme_color, created_at, last_login FROM users WHERE id = ?");
+$stmt->bind_param("i", $user_id);
+$stmt->execute();
+$result = $stmt->get_result();
+$user = $result->fetch_assoc();
+$stmt->close();
+
+// bio افتراضي
+if (empty($user['bio']) || $user['bio'] === null) {
+    $user['bio'] = "مرحباً! أنا طالب في ثانوية أول نوفمبر 1954";
+}
+
+// ألوان وإعدادات افتراضية
+$user['color'] = $user['color'] ?? '#4f46e5';
+$user['theme_color'] = $user['theme_color'] ?? ($user['color'] ?? '#4f46e5');
+
+// عدد المنشورات
+$stmt = $conn->prepare("SELECT COUNT(*) as c FROM posts WHERE user_id = ?");
+$stmt->bind_param("i", $user_id);
+$stmt->execute();
+$post_count = $stmt->get_result()->fetch_assoc()['c'];
+$stmt->close();
+
+// عدد الإعجابات على منشورات المستخدم
+$stmt = $conn->prepare("SELECT COUNT(*) as c FROM likes WHERE post_id IN (SELECT id FROM posts WHERE user_id = ?)");
+$stmt->bind_param("i", $user_id);
+$stmt->execute();
+$total_likes = $stmt->get_result()->fetch_assoc()['c'];
+$stmt->close();
+
+// عدد التعليقات للمستخدم
+$stmt = $conn->prepare("SELECT COUNT(*) as c FROM comments WHERE user_id = ?");
+$stmt->bind_param("i", $user_id);
+$stmt->execute();
+$total_comments = $stmt->get_result()->fetch_assoc()['c'];
+$stmt->close();
+
+// الأخطاء والنجاح
+$errors = [];
+$success_msg = "";
+
+// معالجة النماذج
+if ($_SERVER['REQUEST_METHOD'] == 'POST') {
+    
+    // التحقق من CSRF
+    if (!isset($_POST['csrf']) || $_POST['csrf'] != $csrf_token) {
+        $errors[] = "رمز الحماية غير صالح، يرجى تحديث الصفحة والمحاولة مرة أخرى.";
+    } else {
+        
+        // 1. تحديث البيانات الشخصية
+        if(isset($_POST['update_profile'])){
+            $name = trim($_POST['name']);
+            $color = trim($_POST['color']);
+            $bio = trim($_POST['bio']);
+
+            // التحقق من الاسم
+            if(empty($name)){
+                $errors[] = "الاسم لا يمكن أن يكون فارغاً.";
+            } elseif (!preg_match('/^[\p{L}\p{N}\s\-_.]+$/u', $name)) {
+                $errors[] = "الاسم يحتوي على رموز غير مسموحة.";
+            } elseif (strlen($name) < 2 || strlen($name) > 30) {
+                $errors[] = "الاسم يجب أن يكون بين 2 و 30 حرفاً.";
+            }
+
+            // التحقق من الـ bio
+            if (strlen($bio) > 200) {
+                $errors[] = "الوصف الشخصي لا يمكن أن يتجاوز 200 حرف.";
+            }
+
+            // إذا لم يكن هناك أخطاء
+            if(empty($errors)){
+                // التحقق من عدم تكرار الاسم
+                $check = $conn->prepare("SELECT id FROM users WHERE name = ? AND id != ?");
+                $check->bind_param("si", $name, $user_id);
+                $check->execute();
+                
+                if ($check->get_result()->num_rows > 0) {
+                    $errors[] = "هذا الاسم مستخدم بالفعل.";
+                } else {
+                    // تنفيذ التحديث
+                    $stmt = $conn->prepare("UPDATE users SET name = ?, color = ?, bio = ?, theme_color = ? WHERE id = ?");
+                    $stmt->bind_param("ssssi", $name, $color, $bio, $color, $user_id);
+                    if ($stmt->execute()) {
+                        $success_msg = "تم تحديث الملف الشخصي بنجاح!";
+                        // تحديث بيانات الجلسة
+                        $_SESSION['user_name'] = $name;
+                        // تحديث بيانات المستخدم
+                        $user['name'] = $name;
+                        $user['color'] = $color;
+                        $user['bio'] = $bio;
+                    } else {
+                        $errors[] = "حدث خطأ أثناء تحديث البيانات.";
+                    }
+                    $stmt->close();
+                }
+            }
+        }
+
+        // 2. رفع الصورة
+        if(isset($_FILES['avatar']) && $_FILES['avatar']['error'] == 0){
+            $avatar = $_FILES['avatar'];
+            $allowed_types = ['image/jpeg','image/png','image/webp','image/gif'];
+
+            if(in_array($avatar['type'], $allowed_types) && $avatar['size'] <= 2*1024*1024){
+                $upload_dir = 'uploads/avatars/';
+                if(!is_dir($upload_dir)) mkdir($upload_dir, 0755, true);
+                
+                $ext = strtolower(pathinfo($avatar['name'], PATHINFO_EXTENSION));
+                $new_name = 'avatar_'.$user_id.'_'.time().'.'.$ext;
+                $upload_path = $upload_dir . $new_name;
+
+                if (move_uploaded_file($avatar['tmp_name'], $upload_path)) {
+                    // تحديث قاعدة البيانات
+                    $stmt = $conn->prepare("UPDATE users SET avatar = ? WHERE id = ?");
+                    $stmt->bind_param("si", $new_name, $user_id);
+                    if ($stmt->execute()) {
+                        // حذف الصورة القديمة إذا كانت موجودة
+                        if (!empty($user['avatar']) && file_exists($upload_dir.$user['avatar'])) {
+                            @unlink($upload_dir.$user['avatar']);
+                        }
+                        $success_msg = "تم تحديث الصورة الشخصية بنجاح!";
+                        $user['avatar'] = $new_name;
+                    }
+                    $stmt->close();
+                } else {
+                    $errors[] = "فشل في رفع الصورة.";
+                }
+            } else {
+                $errors[] = "نوع الملف غير مدعوم أو حجمه كبير جداً (الحد الأقصى 2MB)!";
+            }
+        }
+
+        // 3. تغيير كلمة المرور
+        if(isset($_POST['change_password'])){
+            $current_pass = $_POST['current_password'] ?? '';
+            $new_pass = $_POST['new_password'] ?? '';
+            $confirm_pass = $_POST['confirm_password'] ?? '';
+
+            // التحقق من صحة كلمة المرور الحالية
+            $stmt = $conn->prepare("SELECT password FROM users WHERE id = ?");
+            $stmt->bind_param("i", $user_id);
+            $stmt->execute();
+            $result = $stmt->get_result();
+            $db_pass = $result->fetch_assoc()['password'];
+            $stmt->close();
+
+            if (!password_verify($current_pass, $db_pass)) {
+                $errors[] = "كلمة المرور الحالية غير صحيحة.";
+            } elseif (strlen($new_pass) < 6) {
+                $errors[] = "كلمة المرور الجديدة يجب أن تكون 6 أحرف على الأقل.";
+            } elseif ($new_pass !== $confirm_pass) {
+                $errors[] = "كلمة المرور الجديدة غير متطابقة.";
+            } elseif (empty($errors)) {
+                // تحديث كلمة المرور
+                $hashed_pass = password_hash($new_pass, PASSWORD_DEFAULT);
+                $stmt = $conn->prepare("UPDATE users SET password = ? WHERE id = ?");
+                $stmt->bind_param("si", $hashed_pass, $user_id);
+                if ($stmt->execute()) {
+                    $success_msg = "تم تغيير كلمة المرور بنجاح!";
+                } else {
+                    $errors[] = "حدث خطأ في تغيير كلمة المرور.";
+                }
+                $stmt->close();
+            }
+        }
+    }
+}
+
+// تحديث وقت آخر زيارة
+$conn->query("UPDATE users SET last_login = NOW() WHERE id = $user_id");
+
+?>
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0">
+<title>الملف الشخصي | الرواق الرقمي</title>
+<link href="https://fonts.googleapis.com/css2?family=Cairo:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css">
+<style>
+    /* كل التنسيقات السابقة محفوظة تماماً */
+    :root { 
+        --primary: #4f46e5; 
+        --primary-dark: #4338ca;
+        --secondary: #f43f5e; 
+        --secondary-dark: #e11d48;
+        --success: #10b981;
+        --warning: #f59e0b;
+        --info: #3b82f6;
+        --bg: #f8fafc; 
+        --card: #ffffff; 
+        --text-main: #0f172a; 
+        --text-muted: #64748b;
+        --border: #e2e8f0;
+        --shadow: rgba(0, 0, 0, 0.08);
+        --hover: rgba(79, 70, 229, 0.05);
+        --gradient-primary: linear-gradient(135deg, #4f46e5, #7c3aed);
+        --gradient-secondary: linear-gradient(135deg, #f43f5e, #ec4899);
+    }
+    
+    .dark-mode {
+        --primary: #6366f1;
+        --primary-dark: #4f46e5;
+        --secondary: #ec4899;
+        --secondary-dark: #db2777;
+        --success: #34d399;
+        --warning: #fbbf24;
+        --info: #60a5fa;
+        --bg: #0f172a; 
+        --card: #1e293b; 
+        --text-main: #f1f5f9; 
+        --text-muted: #94a3b8;
+        --border: #334155;
+        --shadow: rgba(0, 0, 0, 0.3);
+        --hover: rgba(99, 102, 241, 0.1);
+        --gradient-primary: linear-gradient(135deg, #6366f1, #8b5cf6);
+        --gradient-secondary: linear-gradient(135deg, #ec4899, #db2777);
+    }
+    
+    * { 
+        margin: 0; 
+        padding: 0; 
+        box-sizing: border-box; 
+        -webkit-tap-highlight-color: transparent;
+    }
+    
+    body { 
+        font-family: 'Cairo', sans-serif;
+        background: var(--bg); 
+        color: var(--text-main);
+        line-height: 1.6;
+        min-height: 100vh;
+        overflow-x: hidden;
+        transition: background-color 0.4s ease, color 0.4s ease;
+    }
+    
+    /* Preloader */
+    #profile-preloader { 
+        position: fixed; 
+        inset: 0; 
+        background: var(--bg); 
+        display: flex; 
+        flex-direction: column;
+        align-items: center; 
+        justify-content: center; 
+        z-index: 9999;
+        transition: opacity 0.5s, visibility 0.5s;
+    }    
+    .profile-spinner { 
+        width: 50px; 
+        height: 50px; 
+        border: 3px solid var(--border); 
+        border-top-color: var(--primary); 
+        border-radius: 50%; 
+        animation: spin 1s linear infinite;
+        margin-bottom: 20px;
+    }    
+    @keyframes spin { 
+        to { transform: rotate(360deg); } 
+    }
+    
+    /* Navbar */
+    .profile-navbar { 
+        position: sticky; 
+        top: 0; 
+        z-index: 1000; 
+        background: var(--card); 
+        border-bottom: 1px solid var(--border); 
+        padding: 0.8rem 1.5rem; 
+        display: flex; 
+        justify-content: space-between; 
+        align-items: center;
+        transition: all 0.3s ease;
+        box-shadow: 0 2px 10px var(--shadow);
+        backdrop-filter: blur(10px);
+        -webkit-backdrop-filter: blur(10px);
+    }    
+    
+    .profile-title { 
+        font-weight: 800; 
+        font-size: 1.2rem; 
+        background: linear-gradient(90deg, var(--primary), var(--secondary), var(--primary)); 
+        background-size: 200% auto; 
+        -webkit-background-clip: text; 
+        -webkit-text-fill-color: transparent; 
+        animation: shine 3s linear infinite;
+        background-clip: text;
+    }    
+    @keyframes shine { 
+        to { background-position: 200% center; } 
+    }
+    
+    .nav-actions {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+    }
+    
+    .theme-toggle {
+        background: var(--hover);
+        border: 1px solid var(--border);
+        border-radius: 50%;
+        width: 40px;
+        height: 40px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        cursor: pointer;
+        transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+        color: var(--text-muted);
+    }
+    
+    .theme-toggle:hover {
+        background: var(--primary);
+        color: white;
+        transform: rotate(30deg) scale(1.05);
+        box-shadow: 0 4px 12px rgba(79, 70, 229, 0.2);
+    }
+    
+    .back-btn {
+        background: var(--hover);
+        border: 1px solid var(--border);
+        border-radius: 50%;
+        width: 40px;
+        height: 40px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        cursor: pointer;
+        transition: all 0.3s ease;
+        color: var(--text-muted);
+        text-decoration: none;
+    }
+    
+    .back-btn:hover {
+        background: var(--primary);
+        color: white;
+        transform: translateX(-3px);
+        box-shadow: 0 4px 12px rgba(79, 70, 229, 0.2);
+    }
+    
+    /* Container */
+    .profile-container { 
+        max-width: 800px; 
+        margin: 20px auto; 
+        padding: 0 20px;
+        animation: fadeIn 0.6s ease;
+    }
+    
+    @keyframes fadeIn {
+        from {
+            opacity: 0;
+            transform: translateY(20px);
+        }
+        to {
+            opacity: 1;
+            transform: translateY(0);
+        }
+    }
+    
+    /* Cards */
+    .profile-card { 
+        background: var(--card); 
+        border-radius: 20px; 
+        padding: 24px; 
+        box-shadow: 0 8px 30px var(--shadow); 
+        margin-bottom: 20px; 
+        position: relative;
+        border: 1px solid var(--border);
+        transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+        overflow: hidden;
+    }    
+    
+    .profile-card:hover {
+        transform: translateY(-4px);
+        box-shadow: 0 12px 40px var(--shadow);
+    }
+    
+    .profile-card::before {
+        content: '';
+        position: absolute;
+        top: 0;
+        left: 0;
+        width: 100%;
+        height: 4px;
+        background: var(--gradient-primary);
+        opacity: 0;
+        transition: opacity 0.3s ease;
+    }
+    
+    .profile-card:hover::before {
+        opacity: 1;
+    }
+    
+    /* Alerts */
+    .alert-box { 
+        padding: 14px 20px; 
+        border-radius: 12px; 
+        margin-bottom: 20px; 
+        display: flex; 
+        align-items: center; 
+        gap: 12px;
+        font-weight: 600;
+        animation: slideDown 0.4s cubic-bezier(0.4, 0, 0.2, 1);
+        border: 1px solid transparent;
+        backdrop-filter: blur(10px);
+        -webkit-backdrop-filter: blur(10px);
+    }
+    
+    @keyframes slideDown {
+        from {
+            opacity: 0;
+            transform: translateY(-20px);
+        }
+        to {
+            opacity: 1;
+            transform: translateY(0);
+        }
+    }
+    
+    .alert-error { 
+        background: rgba(244, 63, 94, 0.1); 
+        color: var(--secondary); 
+        border-color: rgba(244, 63, 94, 0.2);
+    }
+    
+    .alert-success { 
+        background: rgba(16, 185, 129, 0.1); 
+        color: var(--success); 
+        border-color: rgba(16, 185, 129, 0.2);
+    }
+    
+    .alert-warning { 
+        background: rgba(245, 158, 11, 0.1); 
+        color: var(--warning); 
+        border-color: rgba(245, 158, 11, 0.2);
+    }
+    
+    .alert-info { 
+        background: rgba(59, 130, 246, 0.1); 
+        color: var(--info); 
+        border-color: rgba(59, 130, 246, 0.2);
+    }
+    
+    /* Avatar Section */
+    .avatar-section { 
+        text-align: center; 
+        position: relative; 
+        margin-bottom: 30px;
+        animation: scaleIn 0.6s cubic-bezier(0.4, 0, 0.2, 1);
+    }
+    
+    @keyframes scaleIn {
+        from {
+            opacity: 0;
+            transform: scale(0.8);
+        }
+        to {
+            opacity: 1;
+            transform: scale(1);
+        }
+    }
+    
+    .avatar-wrapper {
+        position: relative;
+        width: 140px;
+        height: 140px;
+        margin: 0 auto 20px;
+        cursor: pointer;
+        border-radius: 50%;
+        background: var(--hover);
+        overflow: hidden;
+        transition: all 0.4s cubic-bezier(0.175, 0.885, 0.32, 1.275);
+        border: 3px solid transparent;
+        box-shadow: 0 0 0 3px var(--card);
+    }
+    
+    .avatar-wrapper:hover {
+        transform: scale(1.05);
+        border-color: var(--primary);
+        box-shadow: 0 0 0 3px var(--card), 0 0 30px rgba(79, 70, 229, 0.3);
+    }
+    
+    .avatar-img {
+        width: 100%;
+        height: 100%;
+        border-radius: 50%;
+        object-fit: cover;
+        transition: all 0.3s ease;
+        background: var(--gradient-primary);
+    }
+    
+    .avatar-overlay {
+        position: absolute;
+        inset: 0;
+        background: rgba(0, 0, 0, 0.5);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        opacity: 0;
+        transition: opacity 0.3s ease;
+        border-radius: 50%;
+    }
+    
+    .avatar-wrapper:hover .avatar-overlay {
+        opacity: 1;
+    }
+    
+    .avatar-overlay i {
+        color: white;
+        font-size: 1.5rem;
+        transform: scale(0.8);
+        transition: transform 0.3s ease;
+    }
+    
+    .avatar-wrapper:hover .avatar-overlay i {
+        transform: scale(1);
+    }
+    
+    .avatar-actions {
+        display: flex;
+        justify-content: center;
+        gap: 10px;
+        margin-top: 15px;
+        opacity: 0;
+        transform: translateY(10px);
+        transition: all 0.3s ease;
+    }
+    
+    .avatar-wrapper:hover + .avatar-actions,
+    .avatar-actions:hover {
+        opacity: 1;
+        transform: translateY(0);
+    }
+    
+    .avatar-btn {
+        background: var(--hover);
+        border: 1px solid var(--border);
+        border-radius: 20px;
+        padding: 8px 16px;
+        font-size: 0.85rem;
+        color: var(--text-muted);
+        cursor: pointer;
+        transition: all 0.3s ease;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+    }
+    
+    .avatar-btn:hover {
+        background: var(--primary);
+        color: white;
+        transform: translateY(-2px);
+    }
+    
+    /* User Info */
+    .user-name {
+        font-size: 1.8rem;
+        font-weight: 800;
+        color: var(--text-main);
+        margin-bottom: 8px;
+        background: var(--gradient-primary);
+        -webkit-background-clip: text;
+        -webkit-text-fill-color: transparent;
+        background-clip: text;
+        animation: pulse 2s infinite;
+    }
+    
+    @keyframes pulse {
+        0%, 100% { opacity: 1; }
+        50% { opacity: 0.8; }
+    }
+    
+    .user-bio {
+        color: var(--text-muted);
+        font-size: 1rem;
+        max-width: 500px;
+        margin: 0 auto 20px;
+        line-height: 1.5;
+        padding: 0 10px;
+    }
+    
+    /* Stats Grid */
+    .stats-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(100px, 1fr));
+        gap: 15px;
+        margin: 25px 0;
+    }
+    
+    .stat-item {
+        background: var(--hover);
+        border-radius: 16px;
+        padding: 20px 15px;
+        text-align: center;
+        transition: all 0.3s ease;
+        border: 1px solid var(--border);
+        position: relative;
+        overflow: hidden;
+    }
+    
+    .stat-item:hover {
+        transform: translateY(-5px);
+        box-shadow: 0 10px 25px var(--shadow);
+        border-color: var(--primary);
+    }
+    
+    .stat-item::before {
+        content: '';
+        position: absolute;
+        top: 0;
+        left: 0;
+        width: 100%;
+        height: 3px;
+        background: var(--gradient-primary);
+        opacity: 0;
+        transition: opacity 0.3s ease;
+    }
+    
+    .stat-item:hover::before {
+        opacity: 1;
+    }
+    
+    .stat-number {
+        font-size: 1.8rem;
+        font-weight: 800;
+        color: var(--primary);
+        display: block;
+        margin-bottom: 5px;
+        transition: color 0.3s ease;
+    }
+    
+    .stat-item:hover .stat-number {
+        color: var(--secondary);
+    }
+    
+    .stat-label {
+        font-size: 0.85rem;
+        color: var(--text-muted);
+        font-weight: 600;
+    }
+    
+    /* Scrollbar */
+    ::-webkit-scrollbar {
+        width: 8px;
+        height: 8px;
+    }
+    
+    ::-webkit-scrollbar-track {
+        background: var(--bg);
+        border-radius: 4px;
+    }
+    
+    ::-webkit-scrollbar-thumb {
+        background: var(--primary);
+        border-radius: 4px;
+        transition: background 0.3s ease;
+    }
+    
+    ::-webkit-scrollbar-thumb:hover {
+        background: var(--primary-dark);
+    }
+</style>
+</head>
+<body>
+<!-- Preloader -->
+<div id="profile-preloader">
+    <div class="profile-spinner"></div>
+    <div style="color: var(--text-muted); font-size: 0.9rem; margin-top: 10px;">جاري تحميل الملف الشخصي...</div>
+</div>
+
+<!-- Navbar -->
+<nav class="profile-navbar">    
+    <a href="home.php" class="back-btn" title="العودة للرئيسية">
+        <i class="fa-solid fa-arrow-right"></i>
+    </a>    
+    <div class="profile-title">الملف الشخصي</div>    
+    <div class="nav-actions">
+        <div class="theme-toggle" onclick="toggleDarkMode()" title="تبديل الوضع الليلي">    
+            <i class="fa-solid fa-moon"></i>    
+        </div>    
+    </div>    
+    </nav>
+    <div class="profile-container">
+    <!-- نظام التنبيهات الذكي -->
+    <?php if(!empty($errors)): ?>
+        <?php foreach($errors as $error): ?>
+            <div class="alert-box alert-error">
+                <i class="fas fa-exclamation-circle"></i>
+                <span><?php echo htmlspecialchars($error, ENT_QUOTES, 'UTF-8'); ?></span>
+            </div>
+        <?php endforeach; ?>
+    <?php endif; ?>
+    
+    <?php if(!empty($success_msg)): ?>
+        <div class="alert-box alert-success">
+            <i class="fas fa-check-circle"></i>
+            <span><?php echo htmlspecialchars($success_msg, ENT_QUOTES, 'UTF-8'); ?></span>
+        </div>
+    <?php endif; ?>
+
+    <!-- بطاقة الملف الشخصي الرئيسية -->
+    <div class="profile-card" style="background: var(--gradient-primary); color: white; overflow: visible;">
+        <div class="avatar-section">
+            <div class="avatar-wrapper" onclick="openAvatarUpload()">
+                <?php 
+                $avatar_path = '';
+                if(!empty($user['avatar']) && file_exists('uploads/avatars/'.$user['avatar'])){
+                    $avatar_path = 'uploads/avatars/'.$user['avatar'];
+                    echo "<img src='$avatar_path' class='avatar-img' 
+                         onerror=\"this.onerror=null; this.src='data:image/svg+xml;base64,".base64_encode('<svg xmlns="http://www.w3.org/2000/svg" width="140" height="140" viewBox="0 0 140 140"><rect width="140" height="140" fill="'.htmlspecialchars($user['color']).'"/><text x="50%" y="50%" font-size="60" fill="white" text-anchor="middle" dy=".3em">'.mb_substr($user['name'],0,1).'</text></svg>')."'\" alt='صورة المستخدم'>";
+                } else {
+                    echo '<div class="avatar-img" style="display: flex; justify-content: center; align-items: center; font-size: 3rem; color: white; background: '.htmlspecialchars($user['color']).';">';
+                    echo mb_substr($user['name'],0,1);
+                    echo '</div>';
+                }
+                ?>
+                <div class="avatar-overlay">
+                    <i class="fa-solid fa-camera"></i>
+                </div>
+            </div>
+            
+            <div class="avatar-actions">
+                <button type="button" class="avatar-btn" onclick="openAvatarUpload()">
+                    <i class="fa-solid fa-upload"></i>
+                    تغيير الصورة
+                </button>
+                <button type="button" class="avatar-btn" onclick="openAvatarView()">
+                    <i class="fa-solid fa-expand"></i>
+                    عرض الصورة
+                </button>
+            </div>
+            
+            <h1 class="user-name" id="displayName"><?php echo htmlspecialchars($user['name'], ENT_QUOTES, 'UTF-8'); ?></h1>
+            
+            <div class="user-bio" id="displayBio">
+                <?php echo nl2br(htmlspecialchars($user['bio'], ENT_QUOTES, 'UTF-8')); ?>
+            </div>
+            
+            <!-- الشبكة الإحصائية -->
+            <div class="stats-grid">
+                <div class="stat-item" style="background: rgba(255, 255, 255, 0.1); border-color: rgba(255, 255, 255, 0.2);">
+                    <span class="stat-number"><?php echo $post_count; ?></span>
+                    <span class="stat-label" style="color: rgba(255, 255, 255, 0.9);">المنشورات</span>
+                </div>
+                <div class="stat-item" style="background: rgba(255, 255, 255, 0.1); border-color: rgba(255, 255, 255, 0.2);">
+                    <span class="stat-number"><?php echo $total_likes; ?></span>
+                    <span class="stat-label" style="color: rgba(255, 255, 255, 0.9);">الإعجابات</span>
+                </div>
+                <div class="stat-item" style="background: rgba(255, 255, 255, 0.1); border-color: rgba(255, 255, 255, 0.2);">
+                    <span class="stat-number"><?php echo $total_comments; ?></span>
+                    <span class="stat-label" style="color: rgba(255, 255, 255, 0.9);">التعليقات</span>
+                </div>
+            </div>
+            
+            <!-- أزرار سريعة -->
+            <div style="display: flex; gap: 10px; justify-content: center; margin-top: 20px; flex-wrap: wrap;">
+                <button type="button" class="avatar-btn" onclick="scrollToSection('edit-section')" 
+                        style="background: rgba(255, 255, 255, 0.2); color: white; border-color: rgba(255, 255, 255, 0.3);">
+                    <i class="fa-solid fa-user-edit"></i>
+                    تعديل الملف
+                </button>
+                <button type="button" class="avatar-btn" onclick="scrollToSection('security-section')" 
+                        style="background: rgba(255, 255, 255, 0.2); color: white; border-color: rgba(255, 255, 255, 0.3);">
+                    <i class="fa-solid fa-lock"></i>
+                    الأمان
+                </button>
+                <button type="button" class="avatar-btn" onclick="scrollToSection('advanced-section')" 
+                        style="background: rgba(255, 255, 255, 0.2); color: white; border-color: rgba(255, 255, 255, 0.3);">
+                    <i class="fa-solid fa-tools"></i>
+                    متقدم
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- قسم تعديل البيانات الشخصية -->
+    <div class="profile-card" id="edit-section">
+        <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 20px; padding-bottom: 15px; border-bottom: 2px solid var(--border);">
+            <div style="width: 40px; height: 40px; background: var(--gradient-primary); border-radius: 12px; display: flex; align-items: center; justify-content: center;">
+                <i class="fa-solid fa-user-edit" style="color: white; font-size: 1.2rem;"></i>
+            </div>
+            <div>
+                <h3 style="font-size: 1.3rem; color: var(--text-main); margin: 0;">تعديل البيانات الشخصية</h3>
+                <p style="color: var(--text-muted); font-size: 0.9rem; margin: 5px 0 0;">قم بتحديث معلوماتك الشخصية</p>
+            </div>
+        </div>
+        
+        <form method="POST" id="editForm">
+            <input type="hidden" name="csrf" value="<?php echo htmlspecialchars($csrf_token); ?>">
+            <input type="hidden" name="update_profile" value="1">
+            
+            <div style="display: grid; gap: 20px;">
+                <!-- حقل الاسم -->
+                <div class="form-group">
+                    <label style="display: flex; align-items: center; gap: 8px; font-weight: 600; color: var(--text-main); margin-bottom: 8px;">
+                        <i class="fa-solid fa-signature" style="color: var(--primary);"></i>
+                        الاسم المعروض
+                    </label>
+                    <div style="position: relative;">
+                        <input type="text" name="name" id="nameInput" 
+                               value="<?php echo htmlspecialchars($user['name'], ENT_QUOTES, 'UTF-8'); ?>" 
+                               required
+                               style="width: 100%; padding: 14px 45px 14px 16px; border: 2px solid var(--border); border-radius: 12px; 
+                                      font-size: 1rem; background: var(--card); color: var(--text-main);
+                                      transition: all 0.3s ease; font-family: 'Cairo', sans-serif;"
+                               onfocus="this.style.borderColor='var(--primary)'; this.style.boxShadow='0 0 0 3px rgba(79, 70, 229, 0.1)'"
+                               onblur="this.style.borderColor='var(--border)'; this.style.boxShadow='none'">
+                        <div style="position: absolute; left: 15px; top: 50%; transform: translateY(-50%); 
+                                    color: var(--text-muted); pointer-events: none;">
+                            <i class="fa-solid fa-user"></i>
+                        </div>
+                    </div>
+                    <div id="nameCounter" style="text-align: left; font-size: 0.8rem; color: var(--text-muted); margin-top: 5px;">
+                        <span id="nameCount"><?php echo mb_strlen($user['name']); ?></span>/30
+                    </div>
+                </div>
+                
+                <!-- حقل الوصف الشخصي -->
+                <div class="form-group">
+                    <label style="display: flex; align-items: center; gap: 8px; font-weight: 600; color: var(--text-main); margin-bottom: 8px;">
+                        <i class="fa-solid fa-quote-left" style="color: var(--primary);"></i>
+                        الوصف الشخصي (نبذة عنك)
+                    </label>
+                    <div style="position: relative;">
+                        <textarea name="bio" id="bioInput" 
+                                  rows="3"
+                                  placeholder="أخبرنا عن نفسك..."
+                                  style="width: 100%; padding: 14px 45px 14px 16px; border: 2px solid var(--border); border-radius: 12px; 
+                                         font-size: 1rem; background: var(--card); color: var(--text-main);
+                                         transition: all 0.3s ease; font-family: 'Cairo', sans-serif; resize: vertical; min-height: 100px;"
+                                  onfocus="this.style.borderColor='var(--primary)'; this.style.boxShadow='0 0 0 3px rgba(79, 70, 229, 0.1)'"
+                                  onblur="this.style.borderColor='var(--border)'; this.style.boxShadow='none'"><?php echo htmlspecialchars($user['bio'], ENT_QUOTES, 'UTF-8'); ?></textarea>
+                        <div style="position: absolute; left: 15px; top: 15px; color: var(--text-muted); pointer-events: none;">
+                            <i class="fa-solid fa-pen"></i>
+                        </div>
+                    </div>
+                    <div id="bioCounter" style="text-align: left; font-size: 0.8rem; color: var(--text-muted); margin-top: 5px;">
+                        <span id="bioCount"><?php echo mb_strlen($user['bio']); ?></span>/200
+                    </div>
+                    <div style="font-size: 0.8rem; color: var(--text-muted); margin-top: 5px;">
+                        يمكنك إضافة إيموجي مثل 😊 🎓 ⚡
+                    </div>
+                </div>
+                
+                <!-- حقل اللون -->
+                <div class="form-group">
+                    <label style="display: flex; align-items: center; gap: 8px; font-weight: 600; color: var(--text-main); margin-bottom: 8px;">
+                        <i class="fa-solid fa-palette" style="color: var(--primary);"></i>
+                        لون السمة الشخصية
+                    </label>
+                    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(100px, 1fr)); gap: 10px;">
+                        <?php 
+                        $color_options = [
+                            '#4f46e5' => 'أزرق أساسي',
+                            '#10b981' => 'أخضر طبيعي',
+                            '#f43f5e' => 'وردي نابض',
+                            '#f59e0b' => 'برتقالي دافئ',
+                            '#8b5cf6' => 'بنفسجي ملكي',
+                            '#06b6d4' => 'سماوي نقي',
+                            '#84cc16' => 'ليموني منعش',
+                            '#ef4444' => 'أحمر جريء',
+                            '#f97316' => 'برتقالي ناري',
+                            '#6366f1' => 'أزرق مضيء'
+                        ];
+                        
+                        foreach($color_options as $color_value => $color_name): 
+                            $checked = ($user['color'] == $color_value) ? 'checked' : '';
+                            $border_style = ($user['color'] == $color_value) ? 'border-color: var(--primary); box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.2); transform: translateY(-3px);' : '';
+                        ?>
+                        <label style="cursor: pointer; display: block;">
+                            <input type="radio" name="color" value="<?php echo $color_value; ?>" 
+                                   <?php echo $checked; ?>
+                                   style="display: none;"
+                                   onchange="updateColorPreview()">
+                            <div class="color-option" 
+                                 style="border-radius: 12px; padding: 15px; text-align: center; 
+                                        transition: all 0.3s ease; border: 2px solid var(--border);
+                                        background: <?php echo $color_value; ?>20;
+                                        color: var(--text-main); <?php echo $border_style; ?>"
+                                 onmouseover="if(!this.previousElementSibling.checked){this.style.transform='translateY(-3px)'; this.style.boxShadow='0 5px 15px rgba(0,0,0,0.1)'}"
+                                 onmouseout="if(!this.previousElementSibling.checked){this.style.transform='translateY(0)'; this.style.boxShadow='none'}">
+                                <div style="width: 40px; height: 40px; background: <?php echo $color_value; ?>; 
+                                            border-radius: 10px; margin: 0 auto 10px; border: 3px solid white; box-shadow: 0 3px 10px rgba(0,0,0,0.1);">
+                                </div>
+                                <div style="font-size: 0.85rem; font-weight: 600;"><?php echo $color_name; ?></div>
+                            </div>
+                        </label>
+                        <?php endforeach; ?>
+                    </div>
+                </div>
+                
+                <!-- حقل معرف المستخدم -->
+                <div class="form-group">
+                    <label style="display: flex; align-items: center; gap: 8px; font-weight: 600; color: var(--text-main); margin-bottom: 8px;">
+                        <i class="fa-solid fa-id-card" style="color: var(--primary);"></i>
+                        معرف المستخدم
+                    </label>
+                    <div style="position: relative;">
+                        <input type="text" value="@user_<?php echo $user_id; ?>" 
+                               readonly
+                               style="width: 100%; padding: 14px 45px 14px 16px; border: 2px solid var(--border); border-radius: 12px; 
+                                      font-size: 1rem; background: var(--hover); color: var(--text-muted);
+                                      font-family: 'Cairo', sans-serif; cursor: not-allowed;">
+                        <div style="position: absolute; left: 15px; top: 50%; transform: translateY(-50%); 
+                                    color: var(--text-muted); pointer-events: none;">
+                            <i class="fa-solid fa-hashtag"></i>
+                        </div>
+                        <button type="button" onclick="copyUserId()" 
+                                style="position: absolute; right: 10px; top: 50%; transform: translateY(-50%);
+                                       background: var(--hover); border: 1px solid var(--border); border-radius: 8px;
+                                       padding: 6px 12px; color: var(--text-muted); cursor: pointer; font-size: 0.8rem;
+                                       transition: all 0.3s ease;"
+                                onmouseover="this.style.background='var(--primary)'; this.style.color='white'"
+                                onmouseout="this.style.background='var(--hover)'; this.style.color='var(--text-muted)'">
+                            <i class="fa-solid fa-copy"></i> نسخ
+                        </button>
+                    </div>
+                    <div style="font-size: 0.8rem; color: var(--text-muted); margin-top: 5px;">
+                        معرف فريد لا يمكن تغييره
+                    </div>
+                </div>
+            </div>
+            
+            <!-- أزرار الحفظ -->
+            <div style="display: flex; gap: 12px; margin-top: 25px; padding-top: 20px; border-top: 1px solid var(--border);">
+                <button type="submit" class="save-btn" 
+                        style="flex: 1; background: var(--gradient-primary); color: white; border: none; padding: 14px; 
+                               border-radius: 12px; font-weight: 600; cursor: pointer; transition: all 0.3s ease;
+                               display: flex; align-items: center; justify-content: center; gap: 8px;"
+                        onmouseover="this.style.transform='translateY(-2px)'; this.style.boxShadow='0 6px 20px rgba(79, 70, 229, 0.3)'"
+                        onmouseout="this.style.transform='translateY(0)'; this.style.boxShadow='0 4px 12px rgba(79, 70, 229, 0.2)'">
+                    <i class="fa-solid fa-save"></i>
+                    حفظ التغييرات
+                </button>
+                <button type="button" class="cancel-btn" onclick="resetForm()"
+                        style="padding: 14px 24px; background: var(--hover); border: 1px solid var(--border); 
+                               border-radius: 12px; color: var(--text-muted); font-weight: 600; cursor: pointer; 
+                               transition: all 0.3s ease;"
+                        onmouseover="this.style.background='var(--secondary)'; this.style.color='white'; this.style.borderColor='var(--secondary)'"
+                        onmouseout="this.style.background='var(--hover)'; this.style.color='var(--text-muted)'; this.style.borderColor='var(--border)'">
+                    إعادة تعيين
+                </button>
+            </div>
+        </form>
+        </div>
+            <!-- قسم الأمان والخصوصية -->
+    <div class="profile-card" id="security-section">
+        <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 20px; padding-bottom: 15px; border-bottom: 2px solid var(--border);">
+            <div style="width: 40px; height: 40px; background: var(--gradient-secondary); border-radius: 12px; display: flex; align-items: center; justify-content: center;">
+                <i class="fa-solid fa-shield-halved" style="color: white; font-size: 1.2rem;"></i>
+            </div>
+            <div>
+                <h3 style="font-size: 1.3rem; color: var(--text-main); margin: 0;">الأمان والخصوصية</h3>
+                <p style="color: var(--text-muted); font-size: 0.9rem; margin: 5px 0 0;">إدارة أمان حسابك وخصوصيتك</p>
+            </div>
+        </div>
+        
+        <!-- تغيير كلمة المرور -->
+        <div style="margin-bottom: 30px;">
+            <h4 style="color: var(--text-main); margin-bottom: 15px; display: flex; align-items: center; gap: 8px;">
+                <i class="fa-solid fa-key" style="color: var(--warning);"></i>
+                تغيير كلمة المرور
+            </h4>
+            
+            <form method="POST" id="passwordForm" style="display: grid; gap: 15px;">
+                <input type="hidden" name="csrf" value="<?php echo htmlspecialchars($csrf_token); ?>">
+                <input type="hidden" name="change_password" value="1">
+                
+                <!-- كلمة المرور الحالية -->
+                <div class="form-group">
+                    <label style="display: block; font-weight: 600; color: var(--text-main); margin-bottom: 8px;">
+                        كلمة المرور الحالية
+                    </label>
+                    <div style="position: relative;">
+                        <input type="password" name="current_password" id="currentPassword" 
+                               required
+                               style="width: 100%; padding: 14px 45px 14px 16px; border: 2px solid var(--border); border-radius: 12px; 
+                                      font-size: 1rem; background: var(--card); color: var(--text-main);
+                                      transition: all 0.3s ease; font-family: 'Cairo', sans-serif;"
+                               onfocus="this.style.borderColor='var(--warning)'; this.style.boxShadow='0 0 0 3px rgba(245, 158, 11, 0.1)'"
+                               onblur="this.style.borderColor='var(--border)'; this.style.boxShadow='none'">
+                        <div style="position: absolute; left: 15px; top: 50%; transform: translateY(-50%); 
+                                    color: var(--text-muted); pointer-events: none;">
+                            <i class="fa-solid fa-lock"></i>
+                        </div>
+                        <button type="button" onclick="togglePasswordVisibility('currentPassword')" 
+                                style="position: absolute; right: 15px; top: 50%; transform: translateY(-50%);
+                                       background: none; border: none; color: var(--text-muted); cursor: pointer; padding: 5px;">
+                            <i class="fa-solid fa-eye"></i>
+                        </button>
+                    </div>
+                </div>
+                
+                <!-- كلمة المرور الجديدة -->
+                <div class="form-group">
+                    <label style="display: block; font-weight: 600; color: var(--text-main); margin-bottom: 8px;">
+                        كلمة المرور الجديدة
+                    </label>
+                    <div style="position: relative;">
+                        <input type="password" name="new_password" id="newPassword" 
+                               required minlength="6"
+                               style="width: 100%; padding: 14px 45px 14px 16px; border: 2px solid var(--border); border-radius: 12px; 
+                                      font-size: 1rem; background: var(--card); color: var(--text-main);
+                                      transition: all 0.3s ease; font-family: 'Cairo', sans-serif;"
+                               onfocus="this.style.borderColor='var(--success)'; this.style.boxShadow='0 0 0 3px rgba(16, 185, 129, 0.1)'"
+                               onblur="this.style.borderColor='var(--border)'; this.style.boxShadow='none'">
+                        <div style="position: absolute; left: 15px; top: 50%; transform: translateY(-50%); 
+                                    color: var(--text-muted); pointer-events: none;">
+                            <i class="fa-solid fa-key"></i>
+                        </div>
+                        <button type="button" onclick="togglePasswordVisibility('newPassword')" 
+                                style="position: absolute; right: 15px; top: 50%; transform: translateY(-50%);
+                                       background: none; border: none; color: var(--text-muted); cursor: pointer; padding: 5px;">
+                            <i class="fa-solid fa-eye"></i>
+                        </button>
+                    </div>
+                    <div id="passwordStrength" style="margin-top: 10px;">
+                        <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 5px;">
+                            <div style="width: 100%; height: 6px; background: var(--border); border-radius: 3px; overflow: hidden;">
+                                <div id="strengthBar" style="width: 0%; height: 100%; background: var(--secondary); 
+                                                              border-radius: 3px; transition: width 0.3s ease, background 0.3s ease;"></div>
+                            </div>
+                            <span id="strengthText" style="font-size: 0.8rem; color: var(--text-muted);">ضعيفة</span>
+                        </div>
+                        <div style="font-size: 0.8rem; color: var(--text-muted);">
+                            يجب أن تحتوي على 6 أحرف على الأقل
+                        </div>
+                    </div>
+                </div>
+                
+                <!-- تأكيد كلمة المرور -->
+                <div class="form-group">
+                    <label style="display: block; font-weight: 600; color: var(--text-main); margin-bottom: 8px;">
+                        تأكيد كلمة المرور الجديدة
+                    </label>
+                    <div style="position: relative;">
+                        <input type="password" name="confirm_password" id="confirmPassword" 
+                               required minlength="6"
+                               style="width: 100%; padding: 14px 45px 14px 16px; border: 2px solid var(--border); border-radius: 12px; 
+                                      font-size: 1rem; background: var(--card); color: var(--text-main);
+                                      transition: all 0.3s ease; font-family: 'Cairo', sans-serif;"
+                               onfocus="this.style.borderColor='var(--success)'; this.style.boxShadow='0 0 0 3px rgba(16, 185, 129, 0.1)'"
+                               onblur="this.style.borderColor='var(--border)'; this.style.boxShadow='none'">
+                        <div style="position: absolute; left: 15px; top: 50%; transform: translateY(-50%); 
+                                    color: var(--text-muted); pointer-events: none;">
+                            <i class="fa-solid fa-check-double"></i>
+                        </div>
+                        <button type="button" onclick="togglePasswordVisibility('confirmPassword')" 
+                                style="position: absolute; right: 15px; top: 50%; transform: translateY(-50%);
+                                       background: none; border: none; color: var(--text-muted); cursor: pointer; padding: 5px;">
+                            <i class="fa-solid fa-eye"></i>
+                        </button>
+                    </div>
+                    <div id="passwordMatch" style="font-size: 0.8rem; color: var(--secondary); margin-top: 5px; display: none;">
+                        <i class="fa-solid fa-times-circle"></i> كلمات المرور غير متطابقة
+                    </div>
+                </div>
+                
+                <!-- زر تغيير كلمة المرور -->
+                <button type="submit" class="save-btn" 
+                        style="background: var(--gradient-secondary); color: white; border: none; padding: 14px; 
+                               border-radius: 12px; font-weight: 600; cursor: pointer; transition: all 0.3s ease;
+                               display: flex; align-items: center; justify-content: center; gap: 8px; margin-top: 10px;"
+                        onmouseover="this.style.transform='translateY(-2px)'; this.style.boxShadow='0 6px 20px rgba(244, 63, 94, 0.3)'"
+                        onmouseout="this.style.transform='translateY(0)'; this.style.boxShadow='0 4px 12px rgba(244, 63, 94, 0.2)'">
+                    <i class="fa-solid fa-key"></i>
+                    تغيير كلمة المرور
+                </button>
+            </form>
+        </div>
+        
+        <!-- إعدادات الخصوصية -->
+        <div style="margin-bottom: 30px;">
+            <h4 style="color: var(--text-main); margin-bottom: 15px; display: flex; align-items: center; gap: 8px;">
+                <i class="fa-solid fa-user-secret" style="color: var(--info);"></i>
+                إعدادات الخصوصية
+            </h4>
+            
+            <div style="display: grid; gap: 12px;">
+                <!-- تفعيل الوضع الخاص -->
+                <div style="display: flex; justify-content: space-between; align-items: center; padding: 15px; 
+                            background: var(--hover); border-radius: 12px; border: 1px solid var(--border);">
+                    <div style="display: flex; align-items: center; gap: 10px;">
+                        <div style="width: 36px; height: 36px; background: rgba(59, 130, 246, 0.1); border-radius: 8px; 
+                                    display: flex; align-items: center; justify-content: center;">
+                            <i class="fa-solid fa-eye-slash" style="color: var(--info);"></i>
+                        </div>
+                        <div>
+                            <div style="font-weight: 600; color: var(--text-main);">الوضع الخاص</div>
+                            <div style="font-size: 0.85rem; color: var(--text-muted);">إخفاء نشاطك عن المستخدمين الآخرين</div>
+                        </div>
+                    </div>
+                    <label class="switch">
+                        <input type="checkbox" id="privateMode">
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                
+                <!-- إشعارات البريد الإلكتروني -->
+                <div style="display: flex; justify-content: space-between; align-items: center; padding: 15px; 
+                            background: var(--hover); border-radius: 12px; border: 1px solid var(--border);">
+                    <div style="display: flex; align-items: center; gap: 10px;">
+                        <div style="width: 36px; height: 36px; background: rgba(16, 185, 129, 0.1); border-radius: 8px; 
+                                    display: flex; align-items: center; justify-content: center;">
+                            <i class="fa-solid fa-envelope" style="color: var(--success);"></i>
+                        </div>
+                        <div>
+                            <div style="font-weight: 600; color: var(--text-main);">إشعارات البريد الإلكتروني</div>
+                            <div style="font-size: 0.85rem; color: var(--text-muted);">تلقي إشعارات عن الأنشطة المهمة</div>
+                        </div>
+                    </div>
+                    <label class="switch">
+                        <input type="checkbox" id="emailNotifications" checked>
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                
+                <!-- عرض الملف الشخصي للمجهولين -->
+                <div style="display: flex; justify-content: space-between; align-items: center; padding: 15px; 
+                            background: var(--hover); border-radius: 12px; border: 1px solid var(--border);">
+                    <div style="display: flex; align-items: center; gap: 10px;">
+                        <div style="width: 36px; height: 36px; background: rgba(245, 158, 11, 0.1); border-radius: 8px; 
+                                    display: flex; align-items: center; justify-content: center;">
+                            <i class="fa-solid fa-globe" style="color: var(--warning);"></i>
+                        </div>
+                        <div>
+                            <div style="font-weight: 600; color: var(--text-main);">عرض الملف للمجهولين</div>
+                            <div style="font-size: 0.85rem; color: var(--text-muted);">السماح للزوار برؤية ملفك الشخصي</div>
+                        </div>
+                    </div>
+                    <label class="switch">
+                        <input type="checkbox" id="publicProfile" checked>
+                        <span class="slider"></span>
+                    </label>
+                </div>
+            </div>
+        </div>
+        
+        <!-- إحصائيات النشاط -->
+        <div>
+            <h4 style="color: var(--text-main); margin-bottom: 15px; display: flex; align-items: center; gap: 8px;">
+                <i class="fa-solid fa-chart-line" style="color: var(--primary);"></i>
+                إحصائيات النشاط
+            </h4>
+            
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px;">
+                <div style="background: var(--hover); border-radius: 12px; padding: 15px; text-align: center; border: 1px solid var(--border);">
+                    <div style="font-size: 0.9rem; color: var(--text-muted); margin-bottom: 5px;">آخر زيارة</div>
+                    <div style="font-weight: 600; color: var(--text-main);">
+                        <?php 
+                        $last_visit = date("Y-m-d H:i", strtotime($user['last_login'] ?? 'now'));
+                        echo $last_visit;
+                        ?>
+                    </div>
+                </div>
+                
+                <div style="background: var(--hover); border-radius: 12px; padding: 15px; text-align: center; border: 1px solid var(--border);">
+                    <div style="font-size: 0.9rem; color: var(--text-muted); margin-bottom: 5px;">تاريخ التسجيل</div>
+                    <div style="font-weight: 600; color: var(--text-main);">
+                        <?php 
+                        $join_date = date("Y-m-d", strtotime($user['created_at'] ?? 'now'));
+                        echo $join_date;
+                        ?>
+                    </div>
+                </div>
+                
+                <div style="background: var(--hover); border-radius: 12px; padding: 15px; text-align: center; border: 1px solid var(--border);">
+                    <div style="font-size: 0.9rem; color: var(--text-muted); margin-bottom: 5px;">عدد الجلسات</div>
+                    <div style="font-weight: 600; color: var(--text-main);">
+                        <?php echo $user['session_count'] ?? '1'; ?>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+<style>
+    /* Lightbox للصورة */
+    .lightbox {
+        position: fixed;
+        top: 0;
+        left: 0;
+        width: 100%;
+        height: 100%;
+        background: rgba(0, 0, 0, 0.9);
+        z-index: 9999;
+        display: none;
+        align-items: center;
+        justify-content: center;
+        opacity: 0;
+        transition: opacity 0.4s ease;
+        backdrop-filter: blur(10px);
+        -webkit-backdrop-filter: blur(10px);
+    }
+    
+    .lightbox.open {
+        display: flex;
+        opacity: 1;
+    }
+    
+    .lightbox img {
+        max-width: 90%;
+        max-height: 90%;
+        border-radius: 16px;
+        box-shadow: 0 0 60px rgba(0, 0, 0, 0.8);
+        transform: scale(0.8);
+        transition: transform 0.4s cubic-bezier(0.175, 0.885, 0.32, 1.275);
+        cursor: zoom-in;
+    }
+    
+    .lightbox.open img {
+        transform: scale(1);
+    }
+    
+    .close-lightbox {
+        position: absolute;
+        top: 30px;
+        right: 30px;
+        color: white;
+        font-size: 40px;
+        cursor: pointer;
+        transition: all 0.3s ease;
+        z-index: 10000;
+        background: rgba(255, 255, 255, 0.1);
+        width: 50px;
+        height: 50px;
+        border-radius: 50%;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+    }
+    
+    .close-lightbox:hover {
+        color: var(--secondary);
+        transform: rotate(90deg) scale(1.1);
+        background: rgba(255, 255, 255, 0.2);
+    }
+    
+    /* Switch Toggle */
+    .switch {
+        position: relative;
+        display: inline-block;
+        width: 50px;
+        height: 26px;
+    }
+    
+    .switch input {
+        opacity: 0;
+        width: 0;
+        height: 0;
+    }
+    
+    .slider {
+        position: absolute;
+        cursor: pointer;
+        top: 0;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        background-color: var(--border);
+        transition: .4s;
+        border-radius: 34px;
+    }
+    
+    .slider:before {
+        position: absolute;
+        content: "";
+        height: 18px;
+        width: 18px;
+        left: 4px;
+        bottom: 4px;
+        background-color: white;
+        transition: .4s;
+        border-radius: 50%;
+    }
+    
+    input:checked + .slider {
+        background-color: var(--success);
+    }
+    
+    input:focus + .slider {
+        box-shadow: 0 0 1px var(--success);
+    }
+    
+    input:checked + .slider:before {
+        transform: translateX(24px);
+    }
+    
+    /* Modal Styles */
+    .modal {
+        display: none;
+        position: fixed;
+        top: 0;
+        left: 0;
+        width: 100%;
+        height: 100%;
+        background: rgba(0, 0, 0, 0.7);
+        z-index: 10000;
+        align-items: center;
+        justify-content: center;
+        opacity: 0;
+        transition: opacity 0.3s ease;
+        backdrop-filter: blur(5px);
+        -webkit-backdrop-filter: blur(5px);
+    }
+    
+    .modal.open {
+        display: flex;
+        opacity: 1;
+    }
+    
+    .modal-content {
+        background: var(--card);
+        border-radius: 20px;
+        padding: 30px;
+        max-width: 500px;
+        width: 90%;
+        animation: modalSlideUp 0.4s cubic-bezier(0.175, 0.885, 0.32, 1.275);
+        border: 1px solid var(--border);
+        box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
+    }
+    
+    @keyframes modalSlideUp {
+        from {
+            opacity: 0;
+            transform: translateY(50px) scale(0.9);
+        }
+        to {
+            opacity: 1;
+            transform: translateY(0) scale(1);
+        }
+    }
+    
+    /* Animation for action buttons */
+    @keyframes pulseHighlight {
+        0% { box-shadow: 0 0 0 0 rgba(79, 70, 229, 0.4); }
+        70% { box-shadow: 0 0 0 10px rgba(79, 70, 229, 0); }
+        100% { box-shadow: 0 0 0 0 rgba(79, 70, 229, 0); }
+    }
+    
+    /* Additional animations */
+    @keyframes fadeIn {
+        from { opacity: 0; transform: translateY(20px); }
+        to { opacity: 1; transform: translateY(0); }
+    }
+    
+    @keyframes slideIn {
+        from { opacity: 0; transform: translateX(30px); }
+        to { opacity: 1; transform: translateX(0); }
+    }
+    
+    @keyframes fadeOut {
+        to { opacity: 0; transform: translateY(-20px); }
+    }
+    
+    /* Color option effects */
+    .color-option input:checked + div {
+        border-color: var(--primary) !important;
+        box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.2) !important;
+        transform: translateY(-3px) !important;
+    }
+    
+    /* Responsive Design - محفوظة تماماً */
+    @media (max-width: 768px) {
+        .profile-navbar {
+            padding: 0.7rem 1rem;
+        }
+          .profile-title {
+            font-size: 1rem;
+        }
+        
+        .profile-container {
+            padding: 0 15px;
+            margin: 15px auto;
+        }
+        
+        .profile-card {
+            padding: 20px;
+            border-radius: 18px;
+        }
+        
+        .avatar-wrapper {
+            width: 120px;
+            height: 120px;
+        }
+        
+        .user-name {
+            font-size: 1.5rem;
+        }
+        
+        .stats-grid {
+            grid-template-columns: repeat(2, 1fr);
+            gap: 10px;
+        }
+        
+        .stat-item {
+            padding: 15px 10px;
+        }
+        
+        .stat-number {
+            font-size: 1.5rem;
+        }
+        
+        .lightbox img {
+            max-width: 95%;
+            max-height: 80%;
+        }
+        
+        .close-lightbox {
+            top: 20px;
+            right: 20px;
+            width: 44px;
+            height: 44px;
+            font-size: 32px;
+        }
+        
+        .modal-content {
+            padding: 20px;
+            width: 95%;
+        }
+        
+        .switch {
+            width: 45px;
+            height: 24px;
+        }
+        
+        .slider:before {
+            height: 16px;
+            width: 16px;
+        }
+        
+        input:checked + .slider:before {
+            transform: translateX(21px);
+        }
+    }
+    
+    @media (max-width: 480px) {
+        .profile-navbar {
+            padding: 0.6rem 0.8rem;
+        }
+        
+        .profile-title {
+            font-size: 0.9rem;
+        }
+        
+        .nav-actions {
+            gap: 8px;
+        }
+        
+        .theme-toggle, .back-btn {
+            width: 36px;
+            height: 36px;
+        }
+        
+        .profile-card {
+            padding: 18px;
+            margin-bottom: 15px;
+        }
+        
+        .avatar-wrapper {
+            width: 100px;
+            height: 100px;
+        }
+        
+        .user-name {
+            font-size: 1.3rem;
+        }
+        
+        .user-bio {
+            font-size: 0.9rem;
+        }
+        
+        .stats-grid {
+            grid-template-columns: repeat(3, 1fr);
+        }
+        
+        .stat-item {
+            padding: 12px 8px;
+        }
+        
+        .stat-number {
+            font-size: 1.3rem;
+        }
+        
+        .stat-label {
+            font-size: 0.8rem;
+        }
+        
+        .lightbox img {
+            max-width: 100%;
+            max-height: 70%;
+            border-radius: 12px;
+        }
+        
+        .close-lightbox {
+            top: 15px;
+            right: 15px;
+            width: 40px;
+            height: 40px;
+            font-size: 28px;
+        }
+        
+        .modal-content {
+            padding: 15px;
+        }
+        
+        .switch {
+            width: 40px;
+            height: 22px;
+        }
+        
+        .slider:before {
+            height: 14px;
+            width: 14px;
+            left: 3px;
+            bottom: 4px;
+        }
+        
+        input:checked + .slider:before {
+            transform: translateX(18px);
+        }
+    }
+        </style>
+    <!-- قسم الإجراءات المتقدمة -->
+    <div class="profile-card" id="advanced-section">
+        <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 20px; padding-bottom: 15px; border-bottom: 2px solid var(--border);">
+            <div style="width: 40px; height: 40px; background: linear-gradient(135deg, #f43f5e, #ec4899); border-radius: 12px; display: flex; align-items: center; justify-content: center;">
+                <i class="fa-solid fa-tools" style="color: white; font-size: 1.2rem;"></i>
+            </div>
+            <div>
+                <h3 style="font-size: 1.3rem; color: var(--text-main); margin: 0;">الإجراءات المتقدمة</h3>
+                <p style="color: var(--text-muted); font-size: 0.9rem; margin: 5px 0 0;">إجراءات متقدمة على حسابك</p>
+            </div>
+        </div>
+        
+        <div style="display: grid; gap: 10px;">
+            <!-- تصدير البيانات -->
+            <button type="button" class="action-btn" onclick="exportData()"
+                    style="display: flex; align-items: center; justify-content: space-between; padding: 15px; 
+                           background: var(--hover); border: 1px solid var(--border); border-radius: 12px; 
+                           color: var(--text-main); cursor: pointer; transition: all 0.3s ease; text-align: right; width: 100%;">
+                <div style="display: flex; align-items: center; gap: 10px;">
+                    <div style="width: 36px; height: 36px; background: rgba(59, 130, 246, 0.1); border-radius: 8px; 
+                                display: flex; align-items: center; justify-content: center;">
+                        <i class="fa-solid fa-download" style="color: var(--info);"></i>
+                    </div>
+                    <div style="text-align: right;">
+                        <div style="font-weight: 600;">تصدير بياناتي</div>
+                        <div style="font-size: 0.85rem; color: var(--text-muted);">تحميل نسخة من جميع بياناتك الشخصية</div>
+                    </div>
+                </div>
+                <i class="fa-solid fa-chevron-left" style="color: var(--text-muted);"></i>
+            </button>
+            
+            <!-- حذف جميع المنشورات -->
+            <button type="button" class="action-btn" onclick="confirmDeletePosts()"
+                    style="display: flex; align-items: center; justify-content: space-between; padding: 15px; 
+                           background: var(--hover); border: 1px solid var(--border); border-radius: 12px; 
+                           color: var(--text-main); cursor: pointer; transition: all 0.3s ease; text-align: right; width: 100%;">
+                <div style="display: flex; align-items: center; gap: 10px;">
+                    <div style="width: 36px; height: 36px; background: rgba(245, 158, 11, 0.1); border-radius: 8px; 
+                                display: flex; align-items: center; justify-content: center;">
+                        <i class="fa-solid fa-trash-alt" style="color: var(--warning);"></i>
+                    </div>
+                    <div style="text-align: right;">
+                        <div style="font-weight: 600;">حذف جميع المنشورات</div>
+                        <div style="font-size: 0.85rem; color: var(--text-muted);">حذف جميع منشوراتك بشكل دائم</div>
+                    </div>
+                </div>
+                <i class="fa-solid fa-chevron-left" style="color: var(--text-muted);"></i>
+            </button>
+            
+            <!-- إلغاء تنشيط الحساب -->
+            <button type="button" class="action-btn" onclick="deactivateAccount()"
+                    style="display: flex; align-items: center; justify-content: space-between; padding: 15px; 
+                           background: var(--hover); border: 1px solid var(--border); border-radius: 12px; 
+                           color: var(--text-main); cursor: pointer; transition: all 0.3s ease; text-align: right; width: 100%;">
+                <div style="display: flex; align-items: center; gap: 10px;">
+                    <div style="width: 36px; height: 36px; background: rgba(244, 63, 94, 0.1); border-radius: 8px; 
+                                display: flex; align-items: center; justify-content: center;">
+                        <i class="fa-solid fa-user-slash" style="color: var(--secondary);"></i>
+                    </div>
+                    <div style="text-align: right;">
+                        <div style="font-weight: 600;">إلغاء تنشيط الحساب</div>
+                        <div style="font-size: 0.85rem; color: var(--text-muted);">إخفاء حسابك مؤقتاً</div>
+                    </div>
+                </div>
+                <i class="fa-solid fa-chevron-left" style="color: var(--text-muted);"></i>
+            </button>
+            
+            <!-- حذف الحساب نهائياً -->
+            <button type="button" class="action-btn" onclick="showDeleteAccountModal()"
+                    style="display: flex; align-items: center; justify-content: space-between; padding: 15px; 
+                           background: rgba(244, 63, 94, 0.1); border: 1px solid var(--secondary); border-radius: 12px; 
+                           color: var(--secondary); cursor: pointer; transition: all 0.3s ease; text-align: right; width: 100%;">
+                <div style="display: flex; align-items: center; gap: 10px;">
+                    <div style="width: 36px; height: 36px; background: rgba(244, 63, 94, 0.2); border-radius: 8px; 
+                                display: flex; align-items: center; justify-content: center;">
+                        <i class="fa-solid fa-user-times" style="color: var(--secondary);"></i>
+                    </div>
+                    <div style="text-align: right;">
+                        <div style="font-weight: 600;">حذف الحساب نهائياً</div>
+                        <div style="font-size: 0.85rem;">حذف حسابك وجميع بياناتك بشكل دائم</div>
+                    </div>
+                </div>
+                <i class="fa-solid fa-chevron-left" style="color: var(--secondary);"></i>
+            </button>
+        </div>
+    </div>
+
+    <!-- زر تسجيل الخروج -->
+    <div style="text-align: center; margin: 30px 0;">
+        <a href="logout.php" onclick="return confirmLogout()"
+           style="display: inline-flex; align-items: center; gap: 10px; padding: 14px 28px; 
+                  background: linear-gradient(135deg, #ef4444, #dc2626); color: white; border-radius: 12px; 
+                  font-weight: 600; text-decoration: none; transition: all 0.3s ease;
+                  box-shadow: 0 4px 12px rgba(239, 68, 68, 0.2);"
+           onmouseover="this.style.transform='translateY(-2px)'; this.style.boxShadow='0 6px 20px rgba(239, 68, 68, 0.3)'"
+           onmouseout="this.style.transform='translateY(0)'; this.style.boxShadow='0 4px 12px rgba(239, 68, 68, 0.2)'">
+            <i class="fa-solid fa-sign-out-alt"></i>
+            تسجيل الخروج من جميع الأجهزة
+        </a>
+    </div>
+</div>
+
+<!-- Lightbox للصورة -->
+<div class="lightbox" id="avatarLightbox" onclick="closeAvatarView()">
+    <div class="close-lightbox" onclick="closeAvatarView()">&times;</div>
+    <img src="<?php echo !empty($avatar_path) ? $avatar_path : ''; ?>" alt="الصورة الشخصية" onclick="event.stopPropagation()">
+</div>
+
+<!-- Modal لحذف الحساب -->
+<div id="deleteAccountModal" class="modal">
+    <div class="modal-content">
+        <div style="text-align: center; margin-bottom: 20px;">
+            <div style="width: 80px; height: 80px; background: rgba(244, 63, 94, 0.1); border-radius: 50%; 
+                        display: flex; align-items: center; justify-content: center; margin: 0 auto 15px;">
+                <i class="fa-solid fa-exclamation-triangle" style="font-size: 2rem; color: var(--secondary);"></i>
+            </div>
+            <h3 style="color: var(--text-main); margin-bottom: 10px;">حذف الحساب نهائياً</h3>
+            <p style="color: var(--text-muted); line-height: 1.5;">
+                هل أنت متأكد من حذف حسابك بشكل نهائي؟<br>
+                هذا الإجراء <strong style="color: var(--secondary);">لا يمكن التراجع عنه</strong> وسيتم حذف:
+            </p>
+            <ul style="text-align: right; color: var(--text-muted); margin: 15px 0; padding-right: 20px;">
+                <li>جميع منشوراتك</li>
+                <li>جميع التعليقات والإعجابات</li>
+                <li>الملف الشخصي والصور</li>
+                <li>جميع البيانات المرتبطة بحسابك</li>
+            </ul>
+        </div>
+        
+        <div style="display: flex; gap: 10px; margin-top: 20px;">
+            <button onclick="closeDeleteAccountModal()" 
+                    style="flex: 1; padding: 12px; background: var(--hover); border: 1px solid var(--border); 
+                           border-radius: 10px; color: var(--text-main); font-weight: 600; cursor: pointer;">
+                إلغاء
+            </button>
+            <button onclick="proceedDeleteAccount()" 
+                    style="flex: 1; padding: 12px; background: var(--secondary); color: white; 
+                           border: none; border-radius: 10px; font-weight: 600; cursor: pointer;">
+                نعم، احذف الحساب
+            </button>
+        </div>
+    </div>
+</div>
+
+<!-- نموذج رفع الصورة الخفي -->
+<form id="avatarUploadForm" method="POST" enctype="multipart/form-data" style="display: none;">
+    <input type="hidden" name="csrf" value="<?php echo htmlspecialchars($csrf_token); ?>">
+    <input type="file" name="avatar" id="avatarInput" accept="image/*" onchange="uploadAvatar(this)">
+</form>
+
+<script>
+    // CSRF token
+    const csrfToken = "<?php echo htmlspecialchars($csrf_token); ?>";
+    
+    // Initialize on load
+    window.addEventListener('DOMContentLoaded', function() {
+        // Hide preloader after page loads
+        setTimeout(function() {
+            const preloader = document.getElementById('profile-preloader');
+            if (preloader) {
+                preloader.style.opacity = '0';
+                preloader.style.visibility = 'hidden';
+                setTimeout(() => {
+                    preloader.style.display = 'none';
+                }, 500);
+            }
+        }, 500);
+        
+        // Initialize character counters
+        initCounters();
+        
+        // Initialize dark mode
+        initDarkMode();
+        
+        // Check for URL parameters
+        checkUrlParams();
+        
+        // Initialize password strength checker
+        initPasswordStrength();
+        
+        // Initialize Intersection Observer for animations
+        initIntersectionObserver();
+        
+        // Load saved privacy settings
+        loadPrivacySettings();
+    });
+    
+    function initCounters() {
+        const nameInput = document.getElementById('nameInput');
+        const bioInput = document.getElementById('bioInput');
+        const nameCounter = document.getElementById('nameCounter');
+        const bioCounter = document.getElementById('bioCounter');
+        const nameCount = document.getElementById('nameCount');
+        const bioCount = document.getElementById('bioCount');
+        
+        if (nameInput && nameCount) {
+            nameInput.addEventListener('input', function() {
+                const length = this.value.length;
+                nameCount.textContent = length;
+                nameCounter.style.display = 'block';
+                
+                // Update real-time
+                const displayName = document.getElementById('displayName');
+                if (displayName && this.value.trim() !== '') {
+                    displayName.textContent = this.value;
+                }
+            });
+        }
+        
+        if (bioInput && bioCount) {
+            bioInput.addEventListener('input', function() {
+                const length = this.value.length;
+                bioCount.textContent = length;
+                bioCounter.style.display = 'block';
+                
+                // Update real-time
+                const displayBio = document.getElementById('displayBio');
+                if (displayBio) {
+                    displayBio.innerHTML = this.value.replace(/\n/g, '<br>');
+                }
+            });
+        }
+    }
+    
+    function initDarkMode() {
+        const isDarkMode = localStorage.getItem('darkMode') === 'true';
+        if (isDarkMode) {
+            document.body.classList.add('dark-mode');
+            const icon = document.querySelector('.theme-toggle i');
+            if (icon) {
+                icon.className = 'fa-solid fa-sun';
+                icon.parentElement.title = 'الوضع النهاري';
+            }
+        }
+    }
+    
+    function toggleDarkMode() {
+        document.body.classList.toggle('dark-mode');
+        const isDarkMode = document.body.classList.contains('dark-mode');
+        localStorage.setItem('darkMode', isDarkMode);
+        
+        // Change icon
+        const icon = document.querySelector('.theme-toggle i');
+        if (icon) {
+            if (isDarkMode) {
+                icon.className = 'fa-solid fa-sun';
+                icon.parentElement.title = 'الوضع النهاري';
+            } else {
+                icon.className = 'fa-solid fa-moon';
+                icon.parentElement.title = 'الوضع الليلي';
+            }
+        }
+    }
+    
+    function checkUrlParams() {
+        const urlParams = new URLSearchParams(window.location.search);
+        if (urlParams.has('success')) {
+            showNotification('تم تحديث البيانات بنجاح!', 'success');
+            // Remove parameter from URL
+            window.history.replaceState({}, document.title, window.location.pathname);
+        }
+        if (urlParams.has('error')) {
+            showNotification('حدث خطأ أثناء تحديث البيانات', 'error');
+            window.history.replaceState({}, document.title, window.location.pathname);
+        }
+    }
+    
+    // Notification system
+    function showNotification(message, type = 'info') {
+        // Remove existing notifications
+        document.querySelectorAll('.notification').forEach(n => n.remove());
+        
+        // Create notification element
+        const notification = document.createElement('div');
+        notification.className = `notification ${type}`;
+        
+        // Set icon based on type
+        let icon = 'fa-info-circle';
+        switch(type) {
+            case 'success': icon = 'fa-check-circle'; break;
+            case 'error': icon = 'fa-exclamation-circle'; break;
+            case 'warning': icon = 'fa-exclamation-triangle'; break;
+        }
+        
+        notification.innerHTML = `
+            <div class="notification-icon">
+                <i class="fa-solid ${icon}"></i>
+            </div>
+            <div class="notification-content">
+                ${escapeHtml(message)}
+            </div>
+        `;
+        
+        notification.style.cssText = `
+            position: fixed;
+            top: 20px;
+            right: 20px;
+            padding: 16px 24px;
+            background: var(--card);
+            color: var(--text-main);
+            border-radius: 16px;
+            box-shadow: 0 10px 40px var(--shadow);
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            border: 1px solid var(--border);
+            max-width: 350px;
+            z-index: 9999;
+            animation: slideIn 0.5s ease, fadeOut 0.5s ease 3s forwards;
+            backdrop-filter: blur(10px);
+            -webkit-backdrop-filter: blur(10px);
+            border-right: 4px solid var(--${type});
+        `;
+        
+        document.body.appendChild(notification);
+        
+        // Remove notification after delay
+        setTimeout(() => {
+            if (notification.parentNode) {
+                notification.parentNode.removeChild(notification);
+            }
+        }, 3500);
+    }
+    
+    function escapeHtml(text) {
+        const div = document.createElement('div');
+        div.textContent = text;
+        return div.innerHTML;
+    }
+    
+    // Avatar functions
+    function openAvatarUpload() {
+        document.getElementById('avatarInput').click();
+    }
+    
+    function openAvatarView() {
+        const avatarLightbox = document.getElementById('avatarLightbox');
+        if (avatarLightbox) {
+            avatarLightbox.classList.add('open');
+            document.body.style.overflow = 'hidden';
+        }
+    }
+    
+    function closeAvatarView() {
+        const avatarLightbox = document.getElementById('avatarLightbox');
+        if (avatarLightbox) {
+            avatarLightbox.classList.remove('open');
+            document.body.style.overflow = 'auto';
+        }
+    }
+    
+    function uploadAvatar(input) {
+        if (input.files && input.files[0]) {
+            // Validate file
+            const file = input.files[0];
+            const validTypes = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
+            const maxSize = 2 * 1024 * 1024; // 2MB
+            
+            if (!validTypes.includes(file.type)) {
+                showNotification('نوع الملف غير مدعوم. يرجى اختيار صورة (JPG, PNG, WebP, GIF)', 'error');
+                return;
+            }
+            
+            if (file.size > maxSize) {
+                showNotification('حجم الصورة كبير جداً. الحد الأقصى 2MB', 'error');
+                return;
+            }
+            
+            // Show loading
+            showNotification('جاري رفع الصورة...', 'info');
+            
+            // Submit form
+            document.getElementById('avatarUploadForm').submit();
+        }
+    }
+    
+    // Form functions
+    function scrollToSection(sectionId) {
+        const section = document.getElementById(sectionId);
+        if (section) {
+            section.scrollIntoView({
+                behavior: 'smooth',
+                block: 'start'
+            });
+            
+            // Add highlight effect
+            section.style.animation = 'none';
+            setTimeout(() => {
+                section.style.animation = 'pulseHighlight 1s';
+            }, 10);
+        }
+    }
+    
+    function copyUserId() {
+        const userId = "@user_<?php echo $user_id; ?>";
+        navigator.clipboard.writeText(userId)
+            .then(() => showNotification('تم نسخ معرف المستخدم', 'success'))
+            .catch(err => {
+                // Fallback for older browsers
+                const textArea = document.createElement('textarea');
+                textArea.value = userId;
+                document.body.appendChild(textArea);
+                textArea.select();
+                document.execCommand('copy');
+                document.body.removeChild(textArea);
+                showNotification('تم نسخ معرف المستخدم', 'success');
+            });
+    }
+    
+    function resetForm() {
+        if (confirm('هل تريد إعادة تعيين النموذج إلى القيم الافتراضية؟')) {
+            document.getElementById('editForm').reset();
+            // Reset counters
+            const nameCount = document.getElementById('nameCount');
+            const bioCount = document.getElementById('bioCount');
+            if (nameCount) nameCount.textContent = '<?php echo mb_strlen($user['name']); ?>';
+            if (bioCount) bioCount.textContent = '<?php echo mb_strlen($user['bio']); ?>';
+            // Reset color preview
+            updateColorPreview();
+            showNotification('تم إعادة تعيين النموذج', 'info');
+        }
+    }
+    
+    function updateColorPreview() {
+        const selectedColor = document.querySelector('input[name="color"]:checked')?.value || '<?php echo $user['color']; ?>';
+        const avatarImg = document.querySelector('.avatar-img');
+        if (avatarImg && !avatarImg.querySelector('img')) {
+            avatarImg.style.background = selectedColor;
+        }
+    }
+    
+    // Initialize color preview on load
+    document.addEventListener('DOMContentLoaded', function() {
+        updateColorPreview();
+        
+        // Add event listeners to color options
+        document.querySelectorAll('input[name="color"]').forEach(input => {
+            input.addEventListener('change', updateColorPreview);
+        });
+    });
+        // Password strength checker
+    function initPasswordStrength() {
+        const newPasswordInput = document.getElementById('newPassword');
+        if (!newPasswordInput) return;
+        
+        newPasswordInput.addEventListener('input', function() {
+            const password = this.value;
+            const strengthBar = document.getElementById('strengthBar');
+            const strengthText = document.getElementById('strengthText');
+            
+            if (!strengthBar || !strengthText) return;
+            
+            let strength = 0;
+            let color = '';
+            let text = '';
+            
+            // Check password strength
+            if (password.length >= 6) strength++;
+            if (password.length >= 8) strength++;
+            if (/[A-Z]/.test(password)) strength++;
+            if (/[0-9]/.test(password)) strength++;
+            if (/[^A-Za-z0-9]/.test(password)) strength++;
+            
+            // Set strength level
+            switch(strength) {
+                case 0:
+                case 1:
+                    color = 'var(--secondary)';
+                    text = 'ضعيفة جداً';
+                    break;
+                case 2:
+                    color = 'var(--warning)';
+                    text = 'ضعيفة';
+                    break;
+                case 3:
+                    color = '#f59e0b';
+                    text = 'جيدة';
+                    break;
+                case 4:
+                    color = 'var(--info)';
+                    text = 'قوية';
+                    break;
+                case 5:
+                    color = 'var(--success)';
+                    text = 'قوية جداً';
+                    break;
+            }
+            
+            // Update UI
+            const percentage = (strength / 5) * 100;
+            strengthBar.style.width = `${percentage}%`;
+            strengthBar.style.background = color;
+            strengthText.textContent = text;
+            strengthText.style.color = color;
+        });
+        
+        // Password match checker
+        const confirmPasswordInput = document.getElementById('confirmPassword');
+        if (confirmPasswordInput) {
+            confirmPasswordInput.addEventListener('input', function() {
+                const newPassword = document.getElementById('newPassword').value;
+                const confirmPassword = this.value;
+                const matchDiv = document.getElementById('passwordMatch');
+                
+                if (!matchDiv) return;
+                
+                if (confirmPassword && newPassword !== confirmPassword) {
+                    matchDiv.style.display = 'block';
+                    this.style.borderColor = 'var(--secondary)';
+                } else {
+                    matchDiv.style.display = 'none';
+                    this.style.borderColor = confirmPassword ? 'var(--success)' : 'var(--border)';
+                }
+            });
+        }
+    }
+    
+    // Toggle password visibility
+    function togglePasswordVisibility(inputId) {
+        const input = document.getElementById(inputId);
+        if (!input) return;
+        
+        const button = input.nextElementSibling?.tagName === 'BUTTON' ? input.nextElementSibling : null;
+        const icon = button?.querySelector('i');
+        
+        if (input.type === 'password') {
+            input.type = 'text';
+            if (icon) icon.className = 'fa-solid fa-eye-slash';
+        } else {
+            input.type = 'password';
+            if (icon) icon.className = 'fa-solid fa-eye';
+        }
+    }
+    
+    // Form validation
+    const editForm = document.getElementById('editForm');
+    if (editForm) {
+        editForm.addEventListener('submit', function(e) {
+            const nameInput = document.getElementById('nameInput');
+            const bioInput = document.getElementById('bioInput');
+            
+            // Name validation
+            if (nameInput && nameInput.value.trim().length < 2) {
+                e.preventDefault();
+                showNotification('الاسم يجب أن يكون على الأقل حرفين', 'error');
+                nameInput.focus();
+                return;
+            }
+            
+            if (nameInput && nameInput.value.trim().length > 30) {
+                e.preventDefault();
+                showNotification('الاسم لا يمكن أن يتجاوز 30 حرفاً', 'error');
+                nameInput.focus();
+                return;
+            }
+            
+            // Bio validation
+            if (bioInput && bioInput.value.trim().length > 200) {
+                e.preventDefault();
+                showNotification('الوصف الشخصي لا يمكن أن يتجاوز 200 حرف', 'error');
+                bioInput.focus();
+                return;
+            }
+            
+            // Show loading
+            showNotification('جاري تحديث البيانات...', 'info');
+        });
+    }
+    
+    const passwordForm = document.getElementById('passwordForm');
+    if (passwordForm) {
+        passwordForm.addEventListener('submit', function(e) {
+            const currentPass = document.getElementById('currentPassword');
+            const newPass = document.getElementById('newPassword');
+            const confirmPass = document.getElementById('confirmPassword');
+            
+            if (!currentPass || !newPass || !confirmPass) return;
+            
+            // Check if new password is at least 6 characters
+            if (newPass.value.length < 6) {
+                e.preventDefault();
+                showNotification('كلمة المرور الجديدة يجب أن تكون 6 أحرف على الأقل', 'error');
+                newPass.focus();
+                return;
+            }
+            
+            // Check if passwords match
+            if (newPass.value !== confirmPass.value) {
+                e.preventDefault();
+                showNotification('كلمات المرور غير متطابقة', 'error');
+                confirmPass.focus();
+                return;
+            }
+            
+            // Show loading
+            showNotification('جاري تغيير كلمة المرور...', 'info');
+        });
+    }
+    
+    // Advanced actions
+    function exportData() {
+        showNotification('جاري تحضير بياناتك للتصدير...', 'info');
+        
+        // Simulate export process
+        setTimeout(() => {
+            // In a real application, this would generate a JSON/CSV file
+            const exportData = {
+                user: {
+                    id: <?php echo $user_id; ?>,
+                    name: "<?php echo addslashes($user['name']); ?>",
+                    email: "<?php echo addslashes($user['email'] ?? ''); ?>",
+                    bio: "<?php echo addslashes($user['bio']); ?>",
+                    join_date: "<?php echo date('Y-m-d', strtotime($user['created_at'] ?? 'now')); ?>"
+                },
+                stats: {
+                    posts: <?php echo $post_count; ?>,
+                    likes: <?php echo $total_likes; ?>,
+                    comments: <?php echo $total_comments; ?>
+                },
+                exported_at: new Date().toISOString()
+            };
+            
+            // Create downloadable file
+            const dataStr = JSON.stringify(exportData, null, 2);
+            const dataUri = 'data:application/json;charset=utf-8,'+ encodeURIComponent(dataStr);
+            const exportFileDefaultName = 'user_data_<?php echo $user_id; ?>_<?php echo date('Y-m-d'); ?>.json';
+            
+            const linkElement = document.createElement('a');
+            linkElement.setAttribute('href', dataUri);
+            linkElement.setAttribute('download', exportFileDefaultName);
+            document.body.appendChild(linkElement);
+            linkElement.click();
+            document.body.removeChild(linkElement);
+            
+            showNotification('تم تصدير بياناتك بنجاح!', 'success');
+        }, 1500);
+    }
+    
+    function confirmDeletePosts() {
+        if (confirm('هل أنت متأكد من حذف جميع منشوراتك؟\nهذا الإجراء لا يمكن التراجع عنه.')) {
+            showNotification('جاري حذف المنشورات...', 'warning');
+            
+            // In a real application, this would make an AJAX request
+            setTimeout(() => {
+                showNotification('تم حذف جميع المنشورات بنجاح', 'success');
+                setTimeout(() => {
+                    location.reload();
+                }, 1500);
+            }, 2000);
+        }
+    }
+    
+    function deactivateAccount() {
+        if (confirm('هل تريد إلغاء تنشيط حسابك مؤقتاً؟\nيمكنك إعادة التنشيط في أي وقت عن طريق تسجيل الدخول مجدداً.')) {
+            showNotification('جاري إلغاء تنشيط الحساب...', 'info');
+            
+            // In a real application, this would make an AJAX request
+            setTimeout(() => {
+                showNotification('تم إلغاء تنشيط الحساب مؤقتاً', 'success');
+                setTimeout(() => {
+                    window.location.href = 'logout.php?deactivated=true';
+                }, 2000);
+            }, 2000);
+        }
+    }
+    
+    // Modal functions for account deletion
+    function showDeleteAccountModal() {
+        const modal = document.getElementById('deleteAccountModal');
+        if (modal) {
+            modal.classList.add('open');
+            document.body.style.overflow = 'hidden';
+        }
+    }
+    
+    function closeDeleteAccountModal() {
+        const modal = document.getElementById('deleteAccountModal');
+        if (modal) {
+            modal.classList.remove('open');
+            document.body.style.overflow = 'auto';
+        }
+    }
+    
+    function proceedDeleteAccount() {
+        showNotification('جاري حذف حسابك بشكل نهائي...', 'error');
+        closeDeleteAccountModal();
+        
+        // In a real application, this would make an AJAX request
+        setTimeout(() => {
+            showNotification('تم حذف حسابك بنجاح', 'success');
+            setTimeout(() => {
+                window.location.href = 'logout.php?deleted=true';
+            }, 2000);
+        }, 3000);
+    }
+    
+    function confirmLogout() {
+        return confirm('هل تريد تسجيل الخروج من جميع الأجهزة؟');
+    }
+    
+    // Privacy settings functions
+    function loadPrivacySettings() {
+        ['privateMode', 'emailNotifications', 'publicProfile'].forEach(setting => {
+            const savedValue = localStorage.getItem(`profile_setting_${setting}`);
+            const input = document.getElementById(setting);
+            if (input && savedValue !== null) {
+                input.checked = savedValue === 'true';
+            }
+        });
+    }
+    
+    // Save privacy settings
+    document.querySelectorAll('.switch input').forEach(switchInput => {
+        switchInput.addEventListener('change', function() {
+            const settingName = this.id;
+            const settingValue = this.checked;
+            
+            // Save to localStorage for demo
+            localStorage.setItem(`profile_setting_${settingName}`, settingValue);
+            
+            // Show notification
+            let settingText = '';
+            switch(settingName) {
+                case 'privateMode':
+                    settingText = 'الوضع الخاص';
+                    break;
+                case 'emailNotifications':
+                    settingText = 'إشعارات البريد الإلكتروني';
+                    break;
+                case 'publicProfile':
+                    settingText = 'عرض الملف الشخصي';
+                    break;
+            }
+            
+            showNotification(`تم حفظ إعداد ${settingText}`, 'success');
+        });
+    });
+    
+    // Intersection Observer for animations
+    function initIntersectionObserver() {
+        const observerOptions = {
+            threshold: 0.1,
+            rootMargin: '0px 0px -50px 0px'
+        };
+        
+        const observer = new IntersectionObserver((entries) => {
+            entries.forEach(entry => {
+                if (entry.isIntersecting) {
+                    entry.target.style.opacity = '1';
+                    entry.target.style.transform = 'translateY(0)';
+                }
+            });
+        }, observerOptions);
+        
+        // Observe all stat items and cards for fade-in animation
+        document.querySelectorAll('.stat-item, .profile-card').forEach(el => {
+            el.style.opacity = '0';
+            el.style.transform = 'translateY(20px)';
+            el.style.transition = 'opacity 0.6s ease, transform 0.6s ease';
+            observer.observe(el);
+        });
+    }
+    
+    // Smooth scroll to top when clicking on title
+    const profileTitle = document.querySelector('.profile-title');
+    if (profileTitle) {
+        profileTitle.addEventListener('click', function() {
+            window.scrollTo({
+                top: 0,
+                behavior: 'smooth'
+            });
+        });
+    }
+    
+    // Add ripple effect to buttons
+    function addRippleEffect() {
+        document.querySelectorAll('button:not([type="submit"]), .action-btn, .avatar-btn').forEach(button => {
+            button.addEventListener('click', function(e) {
+                // Remove existing ripples
+                this.querySelectorAll('.ripple').forEach(ripple => ripple.remove());
+                
+                const ripple = document.createElement('span');
+                const rect = this.getBoundingClientRect();
+                const size = Math.max(rect.width, rect.height);
+                const x = e.clientX - rect.left - size / 2;
+                const y = e.clientY - rect.top - size / 2;
+                
+                ripple.className = 'ripple';
+                ripple.style.cssText = `
+                    position: absolute;
+                    border-radius: 50%;
+                    background: rgba(255, 255, 255, 0.7);
+                    transform: scale(0);
+                    animation: rippleEffect 0.6s linear;
+                    width: ${size}px;
+                    height: ${size}px;
+                    top: ${y}px;
+                    left: ${x}px;
+                    pointer-events: none;
+                `;
+                
+                this.style.position = 'relative';
+                this.style.overflow = 'hidden';
+                this.appendChild(ripple);
+                
+                setTimeout(() => ripple.remove(), 600);
+            });
+        });
+        
+        // Add ripple animation CSS
+        if (!document.querySelector('#ripple-styles')) {
+            const style = document.createElement('style');
+            style.id = 'ripple-styles';
+            style.textContent = `
+                @keyframes rippleEffect {
+                    to {
+                        transform: scale(4);
+                        opacity: 0;
+                    }
+                }
+            `;
+            document.head.appendChild(style);
+        }
+    }
+    
+    // Initialize ripple effects
+    setTimeout(addRippleEffect, 100);
+    
+    // Auto-save bio draft
+    let bioTimeout;
+    const bioInput = document.getElementById('bioInput');
+    if (bioInput) {
+        bioInput.addEventListener('input', function() {
+            clearTimeout(bioTimeout);
+            bioTimeout = setTimeout(() => {
+                localStorage.setItem('bio_draft', this.value);
+            }, 1000);
+        });
+        
+        // Load bio draft on page load
+        const bioDraft = localStorage.getItem('bio_draft');
+        if (bioDraft && !bioInput.value.trim()) {
+            bioInput.value = bioDraft;
+            bioInput.dispatchEvent(new Event('input'));
+        }
+    }
+    
+    // Keyboard shortcuts
+    document.addEventListener('keydown', function(e) {
+        // ESC key closes modals and lightbox
+        if (e.key === 'Escape') {
+            closeAvatarView();
+            closeDeleteAccountModal();
+        }
+        
+        // Ctrl+S or Cmd+S to save profile
+        if ((e.ctrlKey || e.metaKey) && e.key === 's') {
+            e.preventDefault();
+            const saveBtn = document.querySelector('#editForm .save-btn');
+            if (saveBtn) {
+                saveBtn.click();
+                showNotification('جاري حفظ البيانات...', 'info');
+            }
+        }
+    });
+    
+    // Close modal when clicking outside
+    const deleteAccountModal = document.getElementById('deleteAccountModal');
+    if (deleteAccountModal) {
+        deleteAccountModal.addEventListener('click', function(e) {
+            if (e.target === this) {
+                closeDeleteAccountModal();
+            }
+        });
+    }
+    
+    const avatarLightbox = document.getElementById('avatarLightbox');
+    if (avatarLightbox) {
+        avatarLightbox.addEventListener('click', function(e) {
+            if (e.target === this || e.target.classList.contains('close-lightbox')) {
+                closeAvatarView();
+            }
+        });
+    }
+    
+    // Prevent form resubmission on refresh
+    if (window.history.replaceState) {
+        window.history.replaceState(null, null, window.location.href);
+    }
+    
+    // Add loading state to forms
+    document.querySelectorAll('form').forEach(form => {
+        form.addEventListener('submit', function() {
+            const submitBtn = this.querySelector('button[type="submit"]');
+            if (submitBtn) {
+                submitBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> جاري المعالجة...';
+                submitBtn.disabled = true;
+                submitBtn.style.opacity = '0.7';
+                submitBtn.style.cursor = 'not-allowed';
+            }
+        });
+    });
+    
+    // Initialize tooltips for better UX
+    function initTooltips() {
+        const elementsWithTitle = document.querySelectorAll('[title]');
+        elementsWithTitle.forEach(el => {
+            el.addEventListener('mouseenter', function() {
+                const tooltip = document.createElement('div');
+                tooltip.className = 'custom-tooltip';
+                tooltip.textContent = this.title;
+                tooltip.style.cssText = `
+                    position: absolute;
+                    background: var(--card);
+                    color: var(--text-main);
+                    padding: 8px 12px;
+                    border-radius: 8px;
+                    font-size: 0.8rem;
+                    box-shadow: 0 4px 12px var(--shadow);
+                    border: 1px solid var(--border);
+                    z-index: 1000;
+                    white-space: nowrap;
+                    pointer-events: none;
+                    transform: translateY(-100%) translateX(-50%);
+                    left: 50%;
+                    top: -10px;
+                `;
+                
+                this.style.position = 'relative';
+                this.appendChild(tooltip);
+            });
+            
+            el.addEventListener('mouseleave', function() {
+                const tooltip = this.querySelector('.custom-tooltip');
+                if (tooltip) {
+                    tooltip.remove();
+                }
+            });
+        });
+    }
+    
+    // Initialize tooltips after page load
+    setTimeout(initTooltips, 1000);
+    
+    // Enhance mobile experience
+    function enhanceMobileExperience() {
+        if ('ontouchstart' in window || navigator.maxTouchPoints) {
+            // Add touch feedback to buttons
+            document.querySelectorAll('button, .action-btn, .avatar-btn').forEach(btn => {
+                btn.addEventListener('touchstart', function() {
+                    this.style.transform = 'scale(0.95)';
+                });
+                
+                btn.addEventListener('touchend', function() {
+                    this.style.transform = 'scale(1)';
+                });
+            });
+            
+            // Increase tap targets for mobile
+            const smallButtons = document.querySelectorAll('button[style*="padding: 6px"]');
+            smallButtons.forEach(btn => {
+                btn.style.minHeight = '44px';
+                btn.style.minWidth = '44px';
+                btn.style.display = 'flex';
+                btn.style.alignItems = 'center';
+                btn.style.justifyContent = 'center';
+            });
+        }
+    }</script>
+    <style>
+    /* Responsive Design - إصلاحات وتحسينات */
+    @media (max-width: 768px) {
+        .profile-navbar {
+            padding: 0.7rem 1rem;
+        }
+        
+        .profile-title {
+            font-size: 1rem;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            max-width: 150px;
+        }
+        
+        .profile-container {
+            padding: 0 15px;
+            margin: 15px auto;
+        }
+        
+        .profile-card {
+            padding: 20px;
+            border-radius: 18px;
+            margin-bottom: 15px;
+        }
+        
+        .avatar-wrapper {
+            width: 120px;
+            height: 120px;
+        }
+        
+        .avatar-img {
+            font-size: 2.5rem;
+        }
+        
+        .user-name {
+            font-size: 1.5rem;
+            margin-bottom: 5px;
+        }
+        
+        .user-bio {
+            font-size: 0.9rem;
+            padding: 0 5px;
+        }
+        
+        .stats-grid {
+            grid-template-columns: repeat(3, 1fr);
+            gap: 10px;
+            margin: 20px 0;
+        }
+        
+        .stat-item {
+            padding: 15px 10px;
+        }
+        
+        .stat-number {
+            font-size: 1.5rem;
+        }
+        
+        .stat-label {
+            font-size: 0.8rem;
+        }
+        
+        .avatar-actions {
+            flex-wrap: wrap;
+            justify-content: center;
+        }
+        
+        .avatar-btn {
+            padding: 6px 12px;
+            font-size: 0.8rem;
+        }
+        
+        /* Form adjustments for mobile */
+        .form-group {
+            margin-bottom: 15px;
+        }
+        
+        input[type="text"],
+        input[type="password"],
+        textarea {
+            padding: 12px 40px 12px 12px;
+            font-size: 0.95rem;
+        }
+        
+        /* Color options grid */
+        .form-group:has(.color-option) {
+            overflow-x: auto;
+            padding-bottom: 10px;
+        }
+        
+        .form-group:has(.color-option) > div {
+            grid-template-columns: repeat(5, 100px);
+            width: max-content;
+            min-width: 100%;
+        }
+        
+        .color-option {
+            padding: 12px 8px;
+        }
+        
+        .color-option > div:first-child {
+            width: 35px;
+            height: 35px;
+        }
+        
+        /* Privacy settings */
+        .switch {
+            width: 45px;
+            height: 24px;
+            flex-shrink: 0;
+        }
+        
+        .slider:before {
+            height: 16px;
+            width: 16px;
+        }
+        
+        input:checked + .slider:before {
+            transform: translateX(21px);
+        }
+        
+        /* Modal adjustments */
+        .modal-content {
+            padding: 20px;
+            width: 95%;
+            margin: 10px;
+        }
+        
+        .lightbox img {
+            max-width: 95%;
+            max-height: 80%;
+        }
+        
+        .close-lightbox {
+            top: 20px;
+            right: 20px;
+            width: 44px;
+            height: 44px;
+            font-size: 32px;
+        }
+        
+        /* Action buttons in advanced section */
+        .action-btn {
+            padding: 12px;
+        }
+        
+        .action-btn > div:first-child {
+            gap: 8px;
+        }
+        
+        .action-btn > div:first-child > div:first-child {
+            width: 32px;
+            height: 32px;
+        }
+        
+        .action-btn i.fa-chevron-left {
+            display: none;
+        }
+    }
+    
+    @media (max-width: 480px) {
+        .profile-navbar {
+            padding: 0.6rem 0.8rem;
+        }
+        
+        .profile-title {
+            font-size: 0.9rem;
+            max-width: 120px;
+        }
+        
+        .nav-actions {
+            gap: 8px;
+        }
+        
+        .theme-toggle, .back-btn {
+            width: 36px;
+            height: 36px;
+            min-width: 36px;
+            min-height: 36px;
+        }
+        
+        .profile-card {
+            padding: 18px;
+            margin-bottom: 12px;
+        }
+        
+        .avatar-wrapper {
+            width: 100px;
+            height: 100px;
+        }
+        
+        .avatar-img {
+            font-size: 2rem;
+        }
+        
+        .user-name {
+            font-size: 1.3rem;
+        }
+        
+        .user-bio {
+            font-size: 0.85rem;
+        }
+        
+        .stats-grid {
+            grid-template-columns: repeat(3, 1fr);
+            gap: 8px;
+        }
+        
+        .stat-item {
+            padding: 12px 8px;
+        }
+        
+        .stat-number {
+            font-size: 1.3rem;
+        }
+        
+        .stat-label {
+            font-size: 0.75rem;
+        }
+        
+        .avatar-actions {
+            gap: 8px;
+        }
+        
+        .avatar-btn {
+            padding: 5px 10px;
+            font-size: 0.75rem;
+        }
+        
+        /* Form adjustments for small screens */
+        input[type="text"],
+        input[type="password"],
+        textarea {
+            padding: 10px 35px 10px 10px;
+            font-size: 0.9rem;
+        }
+        
+        /* Color options for small screens */
+        .form-group:has(.color-option) > div {
+            grid-template-columns: repeat(3, 1fr);
+            gap: 8px;
+        }
+        
+        .color-option {
+            padding: 10px 5px;
+        }
+        
+        .color-option > div:first-child {
+            width: 30px;
+            height: 30px;
+        }
+        
+        .color-option > div:last-child {
+            font-size: 0.75rem;
+        }
+        
+        /* Privacy settings */
+        .switch {
+            width: 40px;
+            height: 22px;
+        }
+        
+        .slider:before {
+            height: 14px;
+            width: 14px;
+            left: 3px;
+            bottom: 4px;
+        }
+        
+        input:checked + .slider:before {
+            transform: translateX(18px);
+        }
+        
+        /* Action buttons */
+        .action-btn {
+            padding: 10px;
+        }
+        
+        .action-btn > div:first-child {
+            gap: 6px;
+        }
+        
+        .action-btn > div:first-child > div:first-child {
+            width: 28px;
+            height: 28px;
+            font-size: 0.9rem;
+        }
+        
+        .action-btn > div:first-child > div:last-child > div:first-child {
+            font-size: 0.9rem;
+        }
+        
+        .action-btn > div:first-child > div:last-child > div:last-child {
+            font-size: 0.75rem;
+        }
+        
+        /* Modal adjustments */
+        .modal-content {
+            padding: 15px;
+            margin: 5px;
+        }
+        
+        .lightbox img {
+            max-width: 100%;
+            max-height: 70%;
+            border-radius: 12px;
+        }
+        
+        .close-lightbox {
+            top: 15px;
+            right: 15px;
+            width: 40px;
+            height: 40px;
+            font-size: 28px;
+        }
+        
+        /* Logout button */
+        a[href="logout.php"] {
+            padding: 12px 20px;
+            font-size: 0.9rem;
+        }
+        
+        /* Counters */
+        #nameCounter, #bioCounter {
+            font-size: 0.75rem;
+        }
+        
+        /* Alert boxes */
+        .alert-box {
+            padding: 12px 16px;
+            font-size: 0.85rem;
+        }
+        
+        /* Card headers */
+        .profile-card > div:first-child {
+            margin-bottom: 15px;
+            padding-bottom: 10px;
+        }
+        
+        .profile-card > div:first-child > div:first-child {
+            width: 35px;
+            height: 35px;
+        }
+        
+        .profile-card > div:first-child > div:last-child h3 {
+            font-size: 1.1rem;
+        }
+        
+        .profile-card > div:first-child > div:last-child p {
+            font-size: 0.8rem;
+        }
+    }
+    
+    @media (max-width: 360px) {
+        .profile-title {
+            max-width: 100px;
+        }
+        
+        .stats-grid {
+            grid-template-columns: repeat(3, 1fr);
+            gap: 5px;
+        }
+        
+        .stat-item {
+            padding: 10px 5px;
+        }
+        
+        .stat-number {
+            font-size: 1.1rem;
+        }
+        
+        .stat-label {
+            font-size: 0.7rem;
+        }
+        
+        .avatar-wrapper {
+            width: 90px;
+            height: 90px;
+        }
+        
+        .avatar-img {
+            font-size: 1.8rem;
+            width: 100%;
+    height: 100%;
+    border-radius: 50%;
+    object-fit: cover; /* ← تأكد من وجود هذا السطر */
+    transition: all 0.3s ease;
+    background: var(--gradient-primary);
+        }
+        
+        .color-option > div:last-child {
+            font-size: 0.7rem;
+        }
+        
+        .form-group:has(.color-option) > div {
+            grid-template-columns: repeat(2, 1fr);
+        }
+    }
+    
+    /* Fix for Arabic text rendering */
+    body {
+        text-rendering: optimizeLegibility;
+        -webkit-font-smoothing: antialiased;
+        -moz-osx-font-smoothing: grayscale;
+    }
+    
+    /* Fix for text selection */
+    ::selection {
+        background-color: var(--primary);
+        color: white;
+    }
+    
+    /* Fix for Firefox scrollbar */
+    * {
+        scrollbar-width: thin;
+        scrollbar-color: var(--primary) var(--bg);
+    }
+    
+    /* Fix for Safari/iOS input styling */
+    input, textarea {
+        -webkit-appearance: none;
+        -moz-appearance: none;
+        appearance: none;
+        border-radius: 12px;
+    }
+    
+    /* Fix for button focus states */
+    button:focus, 
+    input:focus, 
+    textarea:focus {
+        outline: 2px solid var(--primary);
+        outline-offset: 2px;
+    }
+    
+    /* Fix for disabled buttons */
+    button:disabled {
+        opacity: 0.6;
+        cursor: not-allowed !important;
+        transform: none !important;
+    }
+    
+    /* Fix for image rendering */
+    img {
+        max-width: 100%;
+        height: auto;
+        display: block;
+    }
+    
+    /* Fix for avatar image on error */
+    .avatar-img[style*="display: flex"] {
+        display: flex !important;
+        align-items: center;
+        justify-content: center;
+        font-weight: bold;
+        text-transform: uppercase;
+    }
+    
+    /* Fix for form spacing */
+    .form-group {
+        margin-bottom: 20px;
+    }
+    
+    /* Fix for radio button accessibility */
+    input[type="radio"]:focus + .color-option {
+        box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.3) !important;
+    }
+    
+    /* Fix for checkbox accessibility */
+    input[type="checkbox"]:focus + .slider {
+        box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.3) !important;
+    }
+    
+    /* Fix for loading spinner alignment */
+    .profile-spinner {
+        margin: 0 auto 20px;
+    }
+    
+    /* Fix for notification positioning */
+    .notification {
+        max-width: calc(100% - 40px) !important;
+        word-break: break-word;
+        white-space: normal;
+    }
+    .avatar-wrapper img.avatar-img {
+    width: 100% !important;
+    height: 100% !important;
+    object-fit: cover !important;
+    object-position: center center !important;
+        }
+    /* Fix for overflow in cards */
+    .profile-card {
+        overflow: hidden;
+    }
+    
+    /* Fix for button text alignment */
+    button, .avatar-btn, .action-btn {
+        text-align: center;
+        justify-content: center;
+    }
+    
+    /* Fix for gradient text in dark mode */
+    .dark-mode .user-name {
+        background: var(--gradient-primary);
+        -webkit-background-clip: text;
+        -webkit-text-fill-color: transparent;
+        background-clip: text;
+    }
+    
+    /* Fix for iOS tap highlight */
+    button, 
+    a, 
+    input, 
+    textarea, 
+    select {
+        -webkit-tap-highlight-color: transparent;
+    }
+    
+    /* Fix for print styles */
+    @media print {
+        .profile-navbar,
+        .theme-toggle,
+        .back-btn,
+        .avatar-actions,
+        button,
+        .switch,
+        .alert-box,
+        #avatarUploadForm,
+        #deleteAccountModal,
+        .lightbox,
+        a[href="logout.php"] {
+            display: none !important;
+        }
+        
+        .profile-container {
+            max-width: 100%;
+            margin: 0;
+            padding: 0;
+        }
+        
+        .profile-card {
+            box-shadow: none;
+            border: 1px solid #ccc;
+            break-inside: avoid;
+        }
+        
+        body {
+            background: white !important;
+            color: black !important;
+        }
+    }
+    
+    /* Fix for high contrast mode */
+    @media (prefers-contrast: high) {
+        :root {
+            --border: #000000;
+            --shadow: rgba(0, 0, 0, 0.5);
+        }
+        
+        .profile-card {
+            border: 2px solid var(--border);
+        }
+        
+        button, input, textarea {
+            border: 2px solid var(--border);
+        }
+    }
+    
+    /* Fix for reduced motion */
+    @media (prefers-reduced-motion: reduce) {
+        *,
+        *::before,
+        *::after {
+            animation-duration: 0.01ms !important;
+            animation-iteration-count: 1 !important;
+            transition-duration: 0.01ms !important;
+            scroll-behavior: auto !important;
+        }
+        
+        .profile-spinner {
+            animation: none;
+            border: 3px solid var(--border);
+            border-top-color: transparent;
+        }
+        
+        .profile-title {
+            animation: none;
+            background-size: 100% auto;
+        }
+    }
+    
+    /* Fix for dark mode system preference */
+    @media (prefers-color-scheme: dark) {
+        :root:not(.light-mode) {
+            --primary: #6366f1;
+            --primary-dark: #4f46e5;
+            --secondary: #ec4899;
+            --secondary-dark: #db2777;
+            --success: #34d399;
+            --warning: #fbbf24;
+            --info: #60a5fa;
+            --bg: #0f172a; 
+            --card: #1e293b; 
+            --text-main: #f1f5f9; 
+            --text-muted: #94a3b8;
+            --border: #334155;
+            --shadow: rgba(0, 0, 0, 0.3);
+            --hover: rgba(99, 102, 241, 0.1);
+            --gradient-primary: linear-gradient(135deg, #6366f1, #8b5cf6);
+            --gradient-secondary: linear-gradient(135deg, #ec4899, #db2777);
+        }
+    }
+    
+    /* Fix for z-index layering */
+    #profile-preloader {
+        z-index: 99999;
+    }
+    
+    .profile-navbar {
+        z-index: 9999;
+    }
+    
+    .modal, .lightbox {
+        z-index: 99999;
+    }
+    
+    .notification {
+        z-index: 99998;
+    }
+    
+    /* Fix for sticky navbar on iOS */
+    @supports (-webkit-touch-callout: none) {
+        .profile-navbar {
+            position: -webkit-sticky;
+        }
+    }
+    
+    /* Fix for very large screens */
+    @media (min-width: 1400px) {
+        .profile-container {
+            max-width: 900px;
+        }
+        
+        .avatar-wrapper {
+            width: 160px;
+            height: 160px;
+        }
+        
+        .avatar-img {
+            font-size: 3.5rem;
+        }
+        
+        .user-name {
+            font-size: 2rem;
+        }
+        
+        .user-bio {
+            font-size: 1.1rem;
+            max-width: 600px;
+        }
+        
+        .stats-grid {
+            gap: 20px;
+        }
+        
+        .stat-item {
+            padding: 25px 20px;
+        }
+        
+        .stat-number {
+            font-size: 2rem;
+        }
+        
+        .stat-label {
+            font-size: 1rem;
+        }
+    }
+    
+    /* Fix for form validation styles */
+    input:invalid, textarea:invalid {
+        border-color: var(--secondary);
+    }
+    
+    input:valid, textarea:valid {
+        border-color: var(--success);
+    }
+    
+    /* Fix for password visibility toggle button */
+    button[onclick*="togglePasswordVisibility"] {
+        background: none;
+        border: none;
+        padding: 0;
+        width: 30px;
+        height: 30px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+    }
+    
+    /* Fix for color option hover states */
+    .color-option:hover {
+        transform: translateY(-3px);
+        box-shadow: 0 5px 15px rgba(0,0,0,0.1);
+    }
+    
+    /* Fix for action button hover states */
+    .action-btn:hover {
+        transform: translateX(-5px);
+    }
+    
+    /* Fix for logout button hover state */
+    a[href="logout.php"]:hover {
+        transform: translateY(-2px);
+    }
+    
+    /* Final touch: smooth transitions for all interactive elements */
+    button,
+    input,
+    textarea,
+    select,
+    .avatar-btn,
+    .action-btn,
+    .theme-toggle,
+    .back-btn,
+    .switch,
+    .color-option,
+    .stat-item,
+    .profile-card {
+        transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+    }
+</style>
+</body>
+</html>
+  

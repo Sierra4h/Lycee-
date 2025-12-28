@@ -1,0 +1,66 @@
+<?php
+session_start();
+include 'db.php';
+
+if (!isset($_SESSION['user_id'])) {
+    header("Location: index.php");
+    exit;
+}
+
+ $user_id = $_SESSION['user_id'];
+ $msg = "";
+
+// التحقق من الرمز
+if ($_SERVER['REQUEST_METHOD'] == 'POST') {
+    $entered_otp = trim($_POST['otp']);
+    
+    $stmt = $conn->prepare("SELECT * FROM users WHERE id = ? AND otp_code = ? AND otp_expiry > NOW() AND is_verified = 0");
+    $stmt->bind_param("is", $user_id, $entered_otp);
+    $stmt->execute();
+    $result = $stmt->get_result();
+
+    if ($result->num_rows > 0) {
+        // الرمز صحيح، قم بتفعيل الحساب
+        $update = $conn->prepare("UPDATE users SET is_verified = 1, otp_code = NULL, otp_expiry = NULL WHERE id = ?");
+        $update->bind_param("i", $user_id);
+        $update->execute();
+        $msg = "<div class='msg-success'>تم تفعيل حسابك بنجاح! 🎉</div>";
+        
+        // إعادة توجيه للرئيسية بعد 3 ثواني
+        echo "<script>setTimeout(() => { window.location.href='home.php'; }, 3000);</script>";
+    } else {
+        $msg = "<div class='msg-error'>الرمز غير صحيح أو منتهي الصلاحية.</div>";
+    }
+    $stmt->close();
+}
+?>
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>تفعيل الحساب</title>
+    <link rel="stylesheet" href="style.css">
+</head>
+<body style="display:flex; justify-content:center; align-items:center; min-height:100vh; background:#f0f2f5;">
+
+<div class="card" style="width:100%; max-width:400px; text-align:center;">
+    <h2 style="color:#1e3a8a; margin-bottom:10px;">تفعيل الحساب</h2>
+    <p style="color:#666; margin-bottom:20px;">أدخل الرمز المرسل لإكمال التسجيل</p>
+    
+    <?php if($msg) echo $msg; ?>
+
+    <form method="POST">
+        <input type="text" name="otp" placeholder="مثال: 123456" maxlength="6" style="text-align:center; font-size:1.5rem; letter-spacing:5px; margin-bottom:15px;" required pattern="\d*" title="أرقام فقط">
+        <button type="submit" class="btn">تفعيل</button>
+    </form>
+
+    <div style="margin-top:20px; border-top:1px solid #eee; padding-top:15px;">
+        <p style="font-size:0.9rem; color:#888;">لم يصلك الرمز؟</p>
+        <!-- زر إعادة الإرسال (محاكاة) -->
+        <button onclick="alert('للأسف، هذه نسخة تجريبية. في الواقع سيتم إرسال الرمز لبريدك الإلكتروني.')" style="background:none; border:none; color:#1877f2; cursor:pointer; font-weight:bold;">إعادة الإرسال</button>
+    </div>
+</div>
+
+</body>
+</html>

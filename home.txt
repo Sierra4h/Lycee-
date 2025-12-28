@@ -1,0 +1,483 @@
+<?php
+session_start();
+if (!isset($_SESSION['user_id'])) { header("Location: index.php"); exit; }
+include 'db.php';
+
+// ضبط التوقيت الجزائري GMT+1
+date_default_timezone_set('Africa/Algiers');
+
+$user_id = $_SESSION['user_id'];
+
+// جلب بيانات المستخدم الحالي
+$u_sql = "SELECT * FROM users WHERE id='$user_id'";
+$user_res = $conn->query($u_sql);
+$user = $user_res->fetch_assoc();
+$current_user_avatar = (!empty($user['avatar'])) ? 'uploads/avatars/'.$user['avatar'] : 'default-avatar.png';
+
+// استعلام المنشورات المطور لجلب الصور المتعددة
+$posts_sql = "SELECT posts.*, users.name, users.color, users.avatar,
+                     GROUP_CONCAT(post_images.image_path ORDER BY post_images.id ASC) as post_images_paths,
+                     (SELECT COUNT(*) FROM likes WHERE likes.post_id = posts.id) as like_count,
+                     (SELECT COUNT(*) FROM comments WHERE comments.post_id = posts.id) as comment_count,
+                     (SELECT COUNT(*) FROM likes WHERE likes.post_id = posts.id AND likes.user_id = $user_id) as user_liked
+              FROM posts 
+              JOIN users ON posts.user_id = users.id 
+              LEFT JOIN post_images ON posts.id = post_images.post_id
+              GROUP BY posts.id
+              ORDER BY posts.created_at DESC";
+$posts_result = $conn->query($posts_sql);
+?>
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>ثانوية أول نوفمبر | الرواق الرقمي</title>
+    <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css">
+    
+    <style>
+        :root {
+            --primary: #4f46e5;
+            --primary-glow: rgba(79, 70, 229, 0.4);
+            --secondary: #f43f5e;
+            --bg: #f8fafc;
+            --card: #ffffff;
+            --text-main: #0f172a;
+            --text-muted: #64748b;
+            --border: #f1f5f9;
+        }
+
+        * { box-sizing: border-box; font-family: 'Cairo', sans-serif; transition: all 0.2s ease; }
+        body { margin: 0; background: var(--bg); color: var(--text-main); padding-bottom: 100px; overflow-x: hidden; }
+
+        /* شاشة التحميل */
+        #preloader { position: fixed; inset: 0; background: #fff; display: flex; align-items: center; justify-content: center; z-index: 9999; }
+        .magic-spinner { width: 45px; height: 45px; border: 4px solid #f1f5f9; border-top-color: var(--primary); border-radius: 50%; animation: spin 0.8s linear infinite; }
+        @keyframes spin { to { transform: rotate(360deg); } }
+
+        /* النافبار */
+        .navbar { 
+            position: sticky; top: 0; z-index: 1000; 
+            background: rgba(255, 255, 255, 0.9); backdrop-filter: blur(15px);
+            border-bottom: 1px solid var(--border); padding: 0.8rem 1.2rem;
+            display: flex; justify-content: space-between; align-items: center;
+        }
+
+        .magic-title {
+            font-weight: 800; font-size: 1.1rem;
+            background: linear-gradient(90deg, #4f46e5, #ec4899, #4f46e5);
+            background-size: 200% auto; -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+            animation: shine 3s linear infinite;
+        }
+        @keyframes shine { to { background-position: 200% center; } }
+
+        .avatar-circle { width: 40px; height: 40px; border-radius: 50%; object-fit: cover; border: 2px solid #fff; box-shadow: 0 4px 10px rgba(0,0,0,0.1); }
+
+        .main-container { max-width: 600px; margin: 15px auto; padding: 0 12px; }
+
+        /* صندوق النشر الأصلي (المحسّن) */
+        .card { background: var(--card); border-radius: 24px; padding: 20px; box-shadow: 0 10px 30px rgba(0,0,0,0.04); margin-bottom: 20px; border: 1px solid var(--border); }
+        .publish-box { position: relative; }
+        .publish-box textarea { width: 100%; border: none; outline: none; resize: none; font-size: 1.05rem; background: transparent; min-height: 60px; padding: 10px 0; }
+        
+        .preview-images-container { display: flex; gap: 10px; overflow-x: auto; margin-top: 10px; padding-bottom: 5px; scrollbar-width: none; }
+        .preview-images-container::-webkit-scrollbar { display: none; }
+        .preview-img-wrapper { position: relative; min-width: 80px; width: 80px; height: 80px; border-radius: 12px; overflow: hidden; }
+        .preview-img-wrapper img { width: 100%; height: 100%; object-fit: cover; }
+        .btn-remove-img { position: absolute; top: 4px; right: 4px; background: rgba(0,0,0,0.6); color: white; border-radius: 50%; width: 18px; height: 18px; display: flex; align-items: center; justify-content: center; font-size: 10px; cursor: pointer; }
+
+        /* المنشورات */
+        .post-card { opacity: 0; transform: translateY(20px); }
+        .post-card.show { opacity: 1; transform: translateY(0); }
+
+        /* عرض الصور المتعددة (Instagram Style) */
+        .post-gallery { position: relative; width: calc(100% + 40px); margin: 10px -20px; background: #000; overflow: hidden; display: flex; align-items: center; }
+        .post-gallery-inner { display: flex; overflow-x: auto; scroll-snap-type: x mandatory; scrollbar-width: none; width: 100%; }
+        .post-gallery-inner::-webkit-scrollbar { display: none; }
+        .post-gallery-inner img { width: 100%; flex-shrink: 0; scroll-snap-align: start; object-fit: contain; max-height: 500px; background: #000; }
+        
+        .gallery-dots { position: absolute; bottom: 12px; left: 50%; transform: translateX(-50%); display: flex; gap: 6px; }
+        .g-dot { width: 6px; height: 6px; background: rgba(255,255,255,0.4); border-radius: 50%; }
+        .g-dot.active { background: #fff; transform: scale(1.2); }
+
+        /* تفاعلات */
+        .btn-action { background: none; border: none; cursor: pointer; color: var(--text-muted); font-weight: 700; display: flex; align-items: center; gap: 6px; padding: 8px 12px; border-radius: 12px; }
+        .btn-action:active { transform: scale(0.9); }
+        .btn-action.liked { color: var(--secondary); animation: heartBeat 0.3s; }
+        @keyframes heartBeat { 0% {transform: scale(1);} 50% {transform: scale(1.3);} 100% {transform: scale(1);} }
+
+        /* التعليقات */
+        .comment-section { max-height: 0; overflow: hidden; opacity: 0; transition: all 0.5s ease; }
+        .comment-section.open { max-height: 2000px; opacity: 1; padding-top: 20px; }
+        .comment-item { display: flex; gap: 12px; margin-bottom: 12px; background: #f8fafc; padding: 12px; border-radius: 18px; }
+
+        /* Lightbox */
+        #lightbox { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.95); z-index: 5000; align-items: center; justify-content: center; }
+        #lightbox img { max-width: 95%; max-height: 85%; border-radius: 8px; box-shadow: 0 0 30px rgba(0,0,0,0.5); }
+
+        .floating-nav { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); width: 92%; max-width: 400px; height: 65px; background: #0f172a; border-radius: 35px; display: flex; justify-content: space-around; align-items: center; z-index: 2000; box-shadow: 0 15px 35px rgba(0,0,0,0.3); }
+        .nav-link { color: #64748b; font-size: 1.4rem; text-decoration: none; position: relative; }
+        .nav-link.active { color: #fff; }
+
+        .post-options-menu { display: none; position: absolute; left: 15px; top: 40px; background: #fff; border-radius: 15px; box-shadow: 0 10px 25px rgba(0,0,0,0.1); border: 1px solid var(--border); overflow: hidden; z-index: 100; min-width: 130px; }
+        .post-options-menu div, .post-options-menu a { padding: 12px 15px; font-size: 0.85rem; cursor: pointer; display: block; text-decoration: none; color: var(--text-main); border-bottom: 1px solid var(--border); }
+        .post-options-menu div:hover { background: #f8fafc; }
+
+        .particle { position: fixed; pointer-events: none; width: 6px; height: 6px; border-radius: 50%; z-index: 9999; animation: fly 0.6s ease-out forwards; }
+        @keyframes fly { to { transform: translate(var(--x), var(--y)) scale(0); opacity: 0; } }
+    </style>
+</head>
+<body>
+
+<div id="preloader"><div class="magic-spinner"></div></div>
+
+<div id="lightbox" onclick="this.style.display='none'"><img src="" id="lightbox-img"></div>
+
+<nav class="navbar">
+    <div class="magic-title">ثانوية أول نوفمبر 1954</div>
+    <div onclick="location.href='profile.php'" style="display:flex; align-items:center; gap:10px; cursor:pointer;">
+        <span style="font-weight:700; font-size:0.9rem; color:var(--text-main);"><?php echo htmlspecialchars($user['name']); ?></span>
+        <img src="<?php echo $current_user_avatar; ?>" class="avatar-circle">
+    </div>
+</nav>
+
+<div class="main-container">
+    
+    <div class="card publish-box">
+        <div style="display:flex; gap:12px;">
+            <img src="<?php echo $current_user_avatar; ?>" class="avatar-circle">
+            <div style="flex:1;">
+                <textarea id="main-post-text" placeholder="بماذا تفكر اليوم يا طالب؟"></textarea>
+                
+                <div id="preview-area" class="preview-images-container"></div>
+            </div>
+        </div>
+        
+        <div style="display:flex; justify-content: space-between; align-items:center; margin-top:15px; border-top: 1px solid var(--border); padding-top:15px;">
+            <div style="display:flex; gap:20px;">
+                <label for="post-imgs" style="cursor:pointer; color:var(--primary); font-size:1.2rem;">
+                    <i class="fa-solid fa-images"></i>
+                    <input type="file" id="post-imgs" multiple accept="image/*" style="display:none;" onchange="handleFileSelect(this)">
+                </label>
+                <i class="fa-solid fa-face-smile" style="color:#f59e0b; font-size:1.2rem; cursor:pointer;"></i>
+            </div>
+            <button onclick="submitNewPost()" id="btn-publish" style="background:var(--primary); color:white; border:none; padding:10px 28px; border-radius:50px; font-weight:800; cursor:pointer; box-shadow:0 4px 12px var(--primary-glow);">نشر</button>
+        </div>
+    </div>
+
+    <div id="feed">
+        <?php while($post = $posts_result->fetch_assoc()): ?>
+        <div class="card post-card" id="post-<?php echo $post['id']; ?>">
+            
+            <div style="display:flex; justify-content: space-between; align-items: center; margin-bottom:15px;">
+                <div style="display:flex; align-items:center; gap:12px;">
+                    <img src="<?php echo (!empty($post['avatar'])) ? 'uploads/avatars/'.$post['avatar'] : 'default-avatar.png'; ?>" class="avatar-circle" style="width:38px; height:38px;">
+                    <div>
+                        <div style="font-weight:700; font-size:0.95rem;"><?php echo htmlspecialchars($post['name']); ?></div>
+                        <div style="font-size:0.75rem; color:var(--text-muted);">
+                            <i class="fa-regular fa-clock" style="font-size:0.65rem;"></i>
+                            <?php 
+                                // التوقيت الجزائري المظبوط
+                                echo date("H:i", strtotime($post['created_at'])); 
+                            ?>
+                        </div>
+                    </div>
+                </div>
+
+                <?php if($post['user_id'] == $user_id): ?>
+                <div style="position: relative;">
+                    <i class="fa-solid fa-ellipsis-v" style="cursor:pointer; color:var(--text-muted); padding:10px;" onclick="togglePostOptions(<?php echo $post['id']; ?>)"></i>
+                    <div class="post-options-menu" id="options-<?php echo $post['id']; ?>">
+                        <div onclick="startEditPost(<?php echo $post['id']; ?>, '<?php echo str_replace(["\r", "\n"], ' ', addslashes($post['content'])); ?>')">
+                            <i class="fa-solid fa-pen-nib"></i> تعديل
+                        </div>
+                        <a href="post.php?delete_post_id=<?php echo $post['id']; ?>" onclick="return confirm('هل تريد حذف هذه الذكرى؟')" style="color:var(--secondary);">
+                            <i class="fa-solid fa-trash-can"></i> حذف
+                        </a>
+                    </div>
+                </div>
+                <?php endif; ?>
+            </div>
+
+            <div style="font-size:1rem; line-height:1.7; margin-bottom:12px; color:#334155;" id="text-<?php echo $post['id']; ?>">
+                <?php echo nl2br(htmlspecialchars($post['content'])); ?>
+            </div>
+
+            <?php if(!empty($post['post_images_paths'])): 
+                $img_array = explode(',', $post['post_images_paths']);
+            ?>
+            <div class="post-gallery">
+                <div class="post-gallery-inner" onscroll="syncDots(this, <?php echo $post['id']; ?>)">
+                    <?php foreach($img_array as $img_path): ?>
+                        <img src="<?php echo $img_path; ?>" onclick="zoomImg(this.src)" loading="lazy">
+                    <?php endforeach; ?>
+                </div>
+                <?php if(count($img_array) > 1): ?>
+                <div class="gallery-dots" id="dots-<?php echo $post['id']; ?>">
+                    <?php foreach($img_array as $idx => $p): ?>
+                        <div class="g-dot <?php echo $idx === 0 ? 'active' : ''; ?>"></div>
+                    <?php endforeach; ?>
+                </div>
+                <?php endif; ?>
+            </div>
+            <?php endif; ?>
+
+            <div style="display:flex; justify-content:space-between; border-top:1px solid var(--border); padding-top:12px; margin-top:5px;">
+                <button class="btn-action <?php echo ($post['user_liked'] > 0) ? 'liked' : ''; ?>" onclick="likeProcess(<?php echo $post['id']; ?>, this)">
+                    <i class="<?php echo ($post['user_liked'] > 0) ? 'fa-solid' : 'fa-regular'; ?> fa-heart"></i> 
+                    <span id="like-num-<?php echo $post['id']; ?>"><?php echo $post['like_count']; ?></span>
+                </button>
+                <button class="btn-action" onclick="showComments(<?php echo $post['id']; ?>)">
+                    <i class="fa-regular fa-comment-dots"></i> <?php echo $post['comment_count']; ?>
+                </button>
+                <button class="btn-action" onclick="alert('سيتم تفعيل المشاركة قريباً')"><i class="fa-solid fa-share-nodes"></i></button>
+            </div>
+
+            <div class="comment-section" id="comment-area-<?php echo $post['id']; ?>">
+                <div style="display:flex; gap:10px; margin-bottom:15px;">
+                    <input type="text" placeholder="أضف تعليقاً..." id="comm-input-<?php echo $post['id']; ?>" style="flex:1; border:1px solid var(--border); border-radius:15px; padding:10px 15px; outline:none; background:#f8fafc; font-size:0.9rem;">
+                    <button onclick="sendComment(<?php echo $post['id']; ?>)" style="background:var(--primary); color:white; border:none; width:40px; height:40px; border-radius:50%; cursor:pointer;"><i class="fa-solid fa-paper-plane"></i></button>
+                </div>
+                <div id="comments-list-<?php echo $post['id']; ?>"></div>
+            </div>
+        </div>
+        <?php endwhile; ?>
+    </div>
+</div>
+
+<div class="floating-nav">
+    <a href="home.php" class="nav-link active"><i class="fa-solid fa-house-chimney"></i></a>
+    <a href="#" class="nav-link"><i class="fa-solid fa-magnifying-glass"></i></a>
+    <a href="profile.php" class="nav-link"><i class="fa-solid fa-circle-user"></i></a>
+    <a href="#" class="nav-link" onclick="location.reload()"><i class="fa-solid fa-rotate-right"></i></a>
+</div>
+
+<script>
+let selectedFiles = []; // مصفوفة الصور التي سيتم رفعها
+
+// عند تحميل الصفحة
+window.onload = () => {
+    document.getElementById('preloader').style.display = 'none';
+    document.querySelectorAll('.post-card').forEach((card, index) => {
+        setTimeout(() => card.classList.add('show'), index * 100);
+    });
+};
+
+// معالجة اختيار الصور وضغطها
+async function handleFileSelect(input) {
+    const files = Array.from(input.files);
+    for (let file of files) {
+        const compressed = await compressImage(file);
+        selectedFiles.push(compressed);
+    }
+    renderPreviews();
+}
+
+function compressImage(file) {
+    return new Promise((resolve) => {
+        const reader = new FileReader();
+        reader.readAsDataURL(file);
+        reader.onload = (e) => {
+            const img = new Image();
+            img.src = e.target.result;
+            img.onload = () => {
+                const canvas = document.createElement('canvas');
+                const ctx = canvas.getContext('2d');
+                let width = img.width, height = img.height;
+                const max = 1080;
+                if (width > height) { if (width > max) { height *= max/width; width = max; } }
+                else { if (height > max) { width *= max/height; height = max; } }
+                canvas.width = width; canvas.height = height;
+                ctx.drawImage(img, 0, 0, width, height);
+                resolve(canvas.toDataURL('image/jpeg', 0.7)); 
+            };
+        };
+    });
+}
+
+function renderPreviews() {
+    const area = document.getElementById('preview-area');
+    area.innerHTML = selectedFiles.map((src, i) => `
+        <div class="preview-img-wrapper">
+            <img src="${src}">
+            <div class="btn-remove-img" onclick="removeImage(${i})">✕</div>
+        </div>
+    `).join('');
+}
+
+function removeImage(index) {
+    selectedFiles.splice(index, 1);
+    renderPreviews();
+}
+
+// إرسال المنشور الجديد
+async function submitNewPost() {
+    const text = document.getElementById('main-post-text').value;
+    const btn = document.getElementById('btn-publish');
+    
+    if(!text.trim() && selectedFiles.length === 0) return;
+
+    btn.disabled = true;
+    btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i>';
+
+    const formData = new FormData();
+    formData.append('content', text);
+    if(selectedFiles.length > 0) {
+        formData.append('images', JSON.stringify(selectedFiles));
+    }
+
+    // فحص إذا كنا في وضع تعديل
+    const editId = document.getElementById('edit_post_id_val');
+    if(editId) {
+        formData.append('update_post_id', editId.value);
+    }
+
+    try {
+        const response = await fetch('post.php', { method: 'POST', body: formData });
+        const result = await response.json();
+        if(result.status === 'success') location.reload();
+    } catch(e) {
+        // في حال كان الرد نصاً وليس JSON
+        location.reload();
+    }
+}
+
+// تكبير الصور
+function zoomImg(src) {
+    document.getElementById('lightbox-img').src = src;
+    document.getElementById('lightbox').style.display = 'flex';
+}
+
+// تحريك نقاط الجاليري
+function syncDots(el, id) {
+    const index = Math.round(el.scrollLeft / el.offsetWidth);
+    const dots = document.getElementById(`dots-${id}`).querySelectorAll('.g-dot');
+    dots.forEach((dot, i) => dot.classList.toggle('active', i === index));
+}
+
+// خيارات المنشور
+function togglePostOptions(id) {
+    const menu = document.getElementById(`options-${id}`);
+    document.querySelectorAll('.post-options-menu').forEach(m => { if(m !== menu) m.style.display = 'none'; });
+    menu.style.display = (menu.style.display === 'block') ? 'none' : 'block';
+}
+
+// وضع التعديل
+function startEditPost(id, content) {
+    document.getElementById('main-post-text').value = content;
+    document.getElementById('main-post-text').focus();
+    document.getElementById('btn-publish').innerText = "تحديث";
+    document.getElementById('btn-publish').style.background = "var(--secondary)";
+    
+    let hidden = document.getElementById('edit_post_id_val');
+    if(!hidden) {
+        hidden = document.createElement('input');
+        hidden.type = 'hidden';
+        hidden.id = 'edit_post_id_val';
+        document.body.appendChild(hidden);
+    }
+    hidden.value = id;
+    
+    window.scrollTo({top: 0, behavior: 'smooth'});
+    togglePostOptions(id);
+}
+
+// نظام الإعجاب
+function likeProcess(postId, btn) {
+    const isLiked = btn.classList.contains('liked');
+    const action = isLiked ? 'remove' : 'add';
+    
+    fetch('like_action.php', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+        body: `post_id=${postId}&action=${action}`
+    }).then(r => r.json()).then(data => {
+        if(data.status === 'success') {
+            btn.classList.toggle('liked');
+            btn.querySelector('i').className = (action === 'add') ? 'fa-solid fa-heart' : 'fa-regular fa-heart';
+            document.getElementById(`like-num-${postId}`).innerText = data.count;
+            if(action === 'add') burstParticles(btn);
+        }
+    });
+}
+
+function burstParticles(btn) {
+    const rect = btn.getBoundingClientRect();
+    for(let i=0; i<10; i++) {
+        const p = document.createElement('div');
+        p.className = 'particle';
+        p.style.background = i % 2 === 0 ? 'var(--secondary)' : 'var(--primary)';
+        p.style.left = (rect.left + rect.width / 2) + 'px';
+        p.style.top = (rect.top + rect.height / 2) + 'px';
+        const x = (Math.random() - 0.5) * 100;
+        const y = (Math.random() - 0.5) * 100;
+        p.style.setProperty('--x', x + 'px');
+        p.style.setProperty('--y', y + 'px');
+        document.body.appendChild(p);
+        setTimeout(() => p.remove(), 600);
+    }
+}
+
+// نظام التعليقات
+function showComments(id) {
+    const area = document.getElementById(`comment-area-${id}`);
+    area.classList.toggle('open');
+    if(area.classList.contains('open')) fetchComments(id);
+}
+
+function fetchComments(id) {
+    fetch('comment_action.php', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+        body: `get_comments=${id}`
+    }).then(r => r.json()).then(data => {
+        const list = document.getElementById(`comments-list-${id}`);
+        list.innerHTML = '';
+        data.comments.forEach(c => {
+            const isMe = c.user_id == <?php echo $user_id; ?>;
+            list.innerHTML += `
+                <div class="comment-item">
+                    <img src="${c.avatar ? 'uploads/avatars/'+c.avatar : 'default-avatar.png'}" class="avatar-circle" style="width:30px; height:30px;">
+                    <div style="flex:1;">
+                        <div style="background:#fff; padding:8px 12px; border-radius:12px; border:1px solid var(--border);">
+                            <div style="font-weight:800; font-size:0.75rem; color:var(--primary);">${c.name}</div>
+                            <div style="font-size:0.85rem;">${c.content}</div>
+                        </div>
+                        ${isMe ? `<div style="font-size:0.7rem; color:var(--secondary); margin:4px 10px; cursor:pointer;" onclick="delComm(${c.id}, ${id})">حذف</div>` : ''}
+                    </div>
+                </div>`;
+        });
+    });
+}
+
+function sendComment(id) {
+    const input = document.getElementById(`comm-input-${id}`);
+    if(!input.value.trim()) return;
+    fetch('comment_action.php', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+        body: `post_id=${id}&content=${encodeURIComponent(input.value)}`
+    }).then(() => { input.value = ''; fetchComments(id); });
+}
+
+function delComm(cId, pId) {
+    if(confirm('حذف التعليق؟')) {
+        fetch('comment_action.php', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+            body: `delete_comment_id=${cId}`
+        }).then(() => fetchComments(pId));
+    }
+}
+
+// إغلاق القوائم عند النقر في الخارج
+window.onclick = (e) => {
+    if(!e.target.classList.contains('fa-ellipsis-v')) {
+        document.querySelectorAll('.post-options-menu').forEach(m => m.style.display = 'none');
+    }
+}
+</script>
+
+</body>
+</html>
